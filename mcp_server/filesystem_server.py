@@ -11,6 +11,9 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pymysql.cursors import DictCursor
 from starlette.responses import JSONResponse
+import asyncio
+import jwt
+from jwt import PyJWKClient
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -43,6 +46,41 @@ mcp = MCPServer("Employee Server")
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 
+AUTH0_DOMAIN = os.getenv("AUTH0_DOMAIN", "")        # dev-fh2j2jni6pqz30vl.us.auth0.com
+AUTH0_AUDIENCE = os.getenv("AUTH0_AUDIENCE", "")    # https://employee-mcp-api
+PUBLIC_URL = os.getenv("PUBLIC_URL", "").rstrip("/")  # https://mcp-railway-deploy-production-e79dd219.up.railway.app
+
+if not (AUTH0_DOMAIN and AUTH0_AUDIENCE and PUBLIC_URL):
+    print(
+        "WARNING: Auth0 not fully configured; only the API key will work.",
+        file=sys.stderr,
+    )
+
+_jwks = (
+    PyJWKClient(f"https://{AUTH0_DOMAIN}/.well-known/jwks.json")
+    if AUTH0_DOMAIN
+    else None
+)
+
+
+def verify_auth0_jwt(token: str) -> bool:
+    """Return True if the token is a valid Auth0 JWT for this API."""
+    if not _jwks or not AUTH0_AUDIENCE:
+        return False
+    try:
+        signing_key = _jwks.get_signing_key_from_jwt(token).key
+        jwt.decode(
+            token,
+            signing_key,
+            algorithms=["RS256"],
+            audience=AUTH0_AUDIENCE,
+            issuer=f"https://{AUTH0_DOMAIN}/",
+            options={"require": ["exp", "iss", "aud"]},
+        )
+        return True
+    except jwt.PyJWTError as error:
+        print(f"JWT rejected: {error}", file=sys.stderr)
+        return False
 
 # ---------------------------------------------------------------------------
 # Database
@@ -247,11 +285,12 @@ if os.getenv("ENABLE_FILE_TOOLS", "false").lower() == "true":
 
 
 # ---------------------------------------------------------------------------
-# API key authentication
 # Pure ASGI middleware (not BaseHTTPMiddleware) so streaming responses work.
 # Accepts either "Authorization: Bearer <key>" or "x-api-key: <key>".
 # ---------------------------------------------------------------------------
-class ApiKeyMiddleware:
+class AuthMiddleware:
+    """Accepts either the static API key (Claude) or an Auth0 JWT (ChatGPT)."""
+
     def __init__(self, app, api_key: str):
         self.app = app
         self.api_key = api_key.encode()
@@ -261,14 +300,46 @@ class ApiKeyMiddleware:
             await self.app(scope, receive, send)
             return
 
+        path = scope["path"]
+
+        # Public OAuth discovery document (must NOT require auth)
+        if path.startswith("/.well-known/oauth-protected-resource"):
+            response = JSONResponse(
+                {
+                    "resource": f"{PUBLIC_URL}/mcp",
+                    "authorization_servers": [f"https://{AUTH0_DOMAIN}/"],
+                    "bearer_methods_supported": ["header"],
+                }
+            )
+            await response(scope, receive, send)
+            return
+
         headers = {k.lower(): v for k, v in scope["headers"]}
         supplied = headers.get(b"x-api-key", b"")
         auth = headers.get(b"authorization", b"")
         if auth[:7].lower() == b"bearer ":
             supplied = auth[7:].strip()
 
-        if not secrets.compare_digest(supplied, self.api_key):
-            response = JSONResponse({"error": "unauthorized"}, status_code=401)
+        authorized = False
+        if supplied:
+            if secrets.compare_digest(supplied, self.api_key):
+                authorized = True                                   # Claude
+            elif supplied.count(b".") == 2:                         # looks like a JWT
+                authorized = await asyncio.to_thread(
+                    verify_auth0_jwt, supplied.decode(errors="ignore")
+                )                                                   # ChatGPT
+
+        if not authorized:
+            response = JSONResponse(
+                {"error": "unauthorized"},
+                status_code=401,
+                headers={
+                    "WWW-Authenticate": (
+                        f'Bearer resource_metadata="{PUBLIC_URL}'
+                        '/.well-known/oauth-protected-resource"'
+                    )
+                },
+            )
             await response(scope, receive, send)
             return
 
@@ -280,7 +351,7 @@ class ApiKeyMiddleware:
 # (421 "Invalid Host header"). This server is public and protected by the API
 # key, so the Host check is switched off.
 security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
-app = ApiKeyMiddleware(
+app = AuthMiddleware(
     mcp.streamable_http_app(transport_security=security),
     os.environ["MCP_API_KEY"],
 )

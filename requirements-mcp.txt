@@ -3,3 +3,7 @@ PyMySQL==1.1.1
 python-dotenv
 uvicorn
 starlette
+python-jose[cryptography]
+PyJWT
+requests
+authlib

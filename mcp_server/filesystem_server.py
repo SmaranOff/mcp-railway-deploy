@@ -47,10 +47,11 @@ mcp = MCPServer("Employee Server")
 READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 
 AUTH0_DOMAIN = os.getenv("AUTH0_DOMAIN", "")        # dev-fh2j2jni6pqz30vl.us.auth0.com
-AUTH0_AUDIENCE = os.getenv("AUTH0_AUDIENCE", "")    # https://employee-mcp-api
+AUTH0_AUDIENCE = os.getenv("AUTH0_AUDIENCE", "")
+AUDIENCES = [a.strip() for a in AUTH0_AUDIENCE.split(",") if a.strip()]    # https://employee-mcp-api
 PUBLIC_URL = os.getenv("PUBLIC_URL", "").rstrip("/")  # https://mcp-railway-deploy-production-e79dd219.up.railway.app
 
-if not (AUTH0_DOMAIN and AUTH0_AUDIENCE and PUBLIC_URL):
+if not (AUTH0_DOMAIN and AUDIENCES and PUBLIC_URL):
     print(
         "WARNING: Auth0 not fully configured; only the API key will work.",
         file=sys.stderr,
@@ -65,7 +66,7 @@ _jwks = (
 
 def verify_auth0_jwt(token: str) -> bool:
     """Return True if the token is a valid Auth0 JWT for this API."""
-    if not _jwks or not AUTH0_AUDIENCE:
+    if not _jwks or not AUDIENCES:
         return False
     try:
         signing_key = _jwks.get_signing_key_from_jwt(token).key
@@ -73,7 +74,7 @@ def verify_auth0_jwt(token: str) -> bool:
             token,
             signing_key,
             algorithms=["RS256"],
-            audience=AUTH0_AUDIENCE,
+            audience=AUDIENCES,
             issuer=f"https://{AUTH0_DOMAIN}/",
             options={"require": ["exp", "iss", "aud"]},
         )

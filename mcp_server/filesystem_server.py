@@ -1,19 +1,20 @@
+import asyncio
+import json
 import os
 import secrets
 import sys
 from pathlib import Path
 
+import jwt
 import pymysql
 import uvicorn
 from dotenv import load_dotenv  # pip install python-dotenv
+from jwt import PyJWKClient
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pymysql.cursors import DictCursor
 from starlette.responses import JSONResponse
-import asyncio
-import jwt
-from jwt import PyJWKClient
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -46,16 +47,44 @@ mcp = MCPServer("Employee Server")
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 
-AUTH0_DOMAIN = os.getenv("AUTH0_DOMAIN", "")        # dev-fh2j2jni6pqz30vl.us.auth0.com
+# ---------------------------------------------------------------------------
+# Auth0 configuration (used for ChatGPT sign-in)
+# AUTH0_DOMAIN   e.g. dev-fh2j2jni6pqz30vl.us.auth0.com   (no https://)
+# AUTH0_AUDIENCE the API identifier(s); comma-separated if more than one.
+#                Must equal the MCP URL, e.g. https://<railway-url>/mcp
+# PUBLIC_URL     the server's public base URL, WITHOUT /mcp and trailing slash
+# ENFORCE_SCOPES set to "false" to switch scope checks off (emergency rollback)
+# ---------------------------------------------------------------------------
+AUTH0_DOMAIN = os.getenv("AUTH0_DOMAIN", "")
 AUTH0_AUDIENCE = os.getenv("AUTH0_AUDIENCE", "")
-AUDIENCES = [a.strip() for a in AUTH0_AUDIENCE.split(",") if a.strip()]    # https://employee-mcp-api
-PUBLIC_URL = os.getenv("PUBLIC_URL", "").rstrip("/")  # https://mcp-railway-deploy-production-e79dd219.up.railway.app
+AUDIENCES = [a.strip() for a in AUTH0_AUDIENCE.split(",") if a.strip()]
+PUBLIC_URL = os.getenv("PUBLIC_URL", "").rstrip("/")
+ENFORCE_SCOPES = os.getenv("ENFORCE_SCOPES", "true").lower() != "false"
 
 if not (AUTH0_DOMAIN and AUDIENCES and PUBLIC_URL):
     print(
         "WARNING: Auth0 not fully configured; only the API key will work.",
         file=sys.stderr,
     )
+
+# Scopes that Auth0 users (ChatGPT) can be granted.
+# Which of these a given person actually receives is decided in Auth0 by the
+# roles assigned to that user (RBAC), not by this list.
+SCOPES_SUPPORTED = ["read:employees", "read:leave_balances", "manage:files"]
+
+# Which scope each tool needs when the caller signed in through Auth0.
+# Callers using the static API key (Claude) are not subject to this map.
+# Tools that are not listed here are denied for Auth0 users.
+# Only users whose Auth0 role includes "manage:files" can use the file tools.
+TOOL_SCOPES = {
+    "list_employees": "read:employees",
+    "get_employee_leave_balance": "read:leave_balances",
+    "list_files": "manage:files",
+    "read_file": "manage:files",
+    "create_file": "manage:files",
+    "update_file": "manage:files",
+    "delete_file": "manage:files",
+}
 
 _jwks = (
     PyJWKClient(f"https://{AUTH0_DOMAIN}/.well-known/jwks.json")
@@ -64,13 +93,14 @@ _jwks = (
 )
 
 
-def verify_auth0_jwt(token: str) -> bool:
-    """Return True if the token is a valid Auth0 JWT for this API."""
+def verify_auth0_jwt(token: str) -> dict | None:
+    """Return the token's claims if it is a valid Auth0 JWT for this API,
+    otherwise None."""
     if not _jwks or not AUDIENCES:
-        return False
+        return None
     try:
         signing_key = _jwks.get_signing_key_from_jwt(token).key
-        jwt.decode(
+        return jwt.decode(
             token,
             signing_key,
             algorithms=["RS256"],
@@ -78,10 +108,57 @@ def verify_auth0_jwt(token: str) -> bool:
             issuer=f"https://{AUTH0_DOMAIN}/",
             options={"require": ["exp", "iss", "aud"]},
         )
-        return True
     except jwt.PyJWTError as error:
         print(f"JWT rejected: {error}", file=sys.stderr)
-        return False
+        return None
+
+
+def token_scopes(claims: dict) -> set[str]:
+    """Collect granted scopes from the 'scope' string and 'permissions' list."""
+    granted = set((claims.get("scope") or "").split())
+    granted |= set(claims.get("permissions") or [])
+    return granted
+
+
+def denied_tool(claims: dict, body: bytes) -> str | None:
+    """Look at a JSON-RPC request body. Return the name of the first tool call
+    the token is NOT allowed to make, or None if everything is allowed."""
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return None  # not JSON: let the MCP SDK reject it
+
+    granted = token_scopes(claims)
+    messages = payload if isinstance(payload, list) else [payload]
+
+    for message in messages:
+        if not isinstance(message, dict) or message.get("method") != "tools/call":
+            continue  # initialize, tools/list, notifications, etc. are allowed
+        params = message.get("params")
+        tool = params.get("name") if isinstance(params, dict) else None
+        needed = TOOL_SCOPES.get(tool)
+        if needed is None or needed not in granted:
+            print(
+                f"Scope check failed: tool={tool!r} needs={needed!r} "
+                f"granted={sorted(granted)}",
+                file=sys.stderr,
+            )
+            return tool or "<unknown>"
+    return None
+
+
+async def read_body(receive) -> bytes:
+    """Read the full request body from an ASGI receive channel."""
+    chunks = []
+    while True:
+        message = await receive()
+        if message["type"] == "http.disconnect":
+            break
+        chunks.append(message.get("body", b""))
+        if not message.get("more_body", False):
+            break
+    return b"".join(chunks)
+
 
 # ---------------------------------------------------------------------------
 # Database
@@ -209,8 +286,10 @@ def list_employees() -> str:
 
 # ---------------------------------------------------------------------------
 # File tools (optional)
-# Off by default because they let anyone holding the API key read, change and
-# delete files on the server. Set ENABLE_FILE_TOOLS=true to turn them on.
+# Off by default because they let callers read, change and delete files on the
+# server. Set ENABLE_FILE_TOOLS=true to turn them on. Callers who signed in
+# through Auth0 (ChatGPT) cannot use them unless granted "manage:files";
+# callers with the API key (Claude) can.
 # Note: on most cloud hosts the disk is wiped on every redeploy unless you
 # attach a persistent volume and point MCP_SHARED_DIR at it.
 # ---------------------------------------------------------------------------
@@ -286,8 +365,15 @@ if os.getenv("ENABLE_FILE_TOOLS", "false").lower() == "true":
 
 
 # ---------------------------------------------------------------------------
+# Authentication and authorization
 # Pure ASGI middleware (not BaseHTTPMiddleware) so streaming responses work.
-# Accepts either "Authorization: Bearer <key>" or "x-api-key: <key>".
+#
+# Two ways in:
+#   1. Static API key (Claude): "Authorization: Bearer <key>" or
+#      "x-api-key: <key>". Full access to every tool.
+#   2. Auth0 access token (ChatGPT): "Authorization: Bearer <jwt>". The token
+#      is verified, and each tool call is allowed only if the token carries
+#      the scope listed for that tool in TOOL_SCOPES.
 # ---------------------------------------------------------------------------
 class AuthMiddleware:
     """Accepts either the static API key (Claude) or an Auth0 JWT (ChatGPT)."""
@@ -309,6 +395,7 @@ class AuthMiddleware:
                 {
                     "resource": f"{PUBLIC_URL}/mcp",
                     "authorization_servers": [f"https://{AUTH0_DOMAIN}/"],
+                    "scopes_supported": SCOPES_SUPPORTED,
                     "bearer_methods_supported": ["header"],
                 }
             )
@@ -322,13 +409,15 @@ class AuthMiddleware:
             supplied = auth[7:].strip()
 
         authorized = False
+        claims = None  # set only for Auth0 callers
         if supplied:
             if secrets.compare_digest(supplied, self.api_key):
-                authorized = True                                   # Claude
-            elif supplied.count(b".") == 2:                         # looks like a JWT
-                authorized = await asyncio.to_thread(
+                authorized = True  # Claude: full access
+            elif supplied.count(b".") == 2:  # looks like a JWT
+                claims = await asyncio.to_thread(
                     verify_auth0_jwt, supplied.decode(errors="ignore")
-                )                                                   # ChatGPT
+                )
+                authorized = claims is not None  # ChatGPT
 
         if not authorized:
             response = JSONResponse(
@@ -337,11 +426,44 @@ class AuthMiddleware:
                 headers={
                     "WWW-Authenticate": (
                         f'Bearer resource_metadata="{PUBLIC_URL}'
-                        '/.well-known/oauth-protected-resource"'
+                        '/.well-known/oauth-protected-resource", '
+                        f'scope="{" ".join(SCOPES_SUPPORTED)}"'
                     )
                 },
             )
             await response(scope, receive, send)
+            return
+
+        # Per-tool scope enforcement for Auth0 callers (API-key callers skip it)
+        if claims is not None and ENFORCE_SCOPES and scope["method"] == "POST":
+            body = await read_body(receive)
+            blocked = denied_tool(claims, body)
+
+            if blocked is not None:
+                response = JSONResponse(
+                    {
+                        "error": "insufficient_scope",
+                        "message": f"Your sign-in is not allowed to use '{blocked}'.",
+                    },
+                    status_code=403,
+                    headers={
+                        "WWW-Authenticate": 'Bearer error="insufficient_scope"'
+                    },
+                )
+                await response(scope, receive, send)
+                return
+
+            # Hand the body we consumed back to the MCP app
+            replayed = False
+
+            async def replay():
+                nonlocal replayed
+                if not replayed:
+                    replayed = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return await receive()
+
+            await self.app(scope, replay, send)
             return
 
         await self.app(scope, receive, send)
@@ -349,8 +471,8 @@ class AuthMiddleware:
 
 # The MCP endpoint is served at /mcp.
 # SDK 2.x rejects any Host header other than localhost unless told otherwise
-# (421 "Invalid Host header"). This server is public and protected by the API
-# key, so the Host check is switched off.
+# (421 "Invalid Host header"). This server is public and every request must
+# carry an API key or Auth0 token, so the Host check is switched off.
 security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
 app = AuthMiddleware(
     mcp.streamable_http_app(transport_security=security),

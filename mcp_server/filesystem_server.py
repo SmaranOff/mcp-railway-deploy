@@ -1,20 +1,43 @@
+"""Employee MCP server.
+
+Claude and ChatGPT connect here (MCP over HTTPS at /mcp).
+
+There is NO hand-written tool code in this file. At startup it downloads the
+OpenAPI spec of the Employee Leave REST API (api.py) and FastMCP turns every
+endpoint into an MCP tool automatically (FastMCP.from_openapi). A tool call is
+forwarded to the REST API, which runs the real business logic.
+
+To add or change a tool: change the REST API (api.py) and redeploy both
+services. Nothing here needs to change, except TOOL_SCOPES if the new
+endpoint should be usable by ChatGPT sign-ins.
+"""
+
 import asyncio
 import json
 import os
 import secrets
 import sys
+import time
 from pathlib import Path
 
 import jwt
-import pymysql
 import uvicorn
 from dotenv import load_dotenv  # pip install python-dotenv
+from fastmcp import FastMCP
 from jwt import PyJWKClient
-from mcp.server.mcpserver import MCPServer
-from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
-from pymysql.cursors import DictCursor
 from starlette.responses import JSONResponse
+
+# FastMCP 4 uses httpx2; FastMCP 2.x / 3.x use httpx. Use whichever is present.
+try:
+    import httpx2 as http_lib
+except ImportError:
+    import httpx as http_lib
+
+# The route-mapping classes moved between FastMCP versions.
+try:
+    from fastmcp.server.providers.openapi import MCPType, RouteMap
+except ImportError:
+    from fastmcp.server.openapi import MCPType, RouteMap
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -30,11 +53,9 @@ for env_file in (HERE / ".env.docker", HERE.parent / ".env.docker"):
         break
 
 REQUIRED_ENV = [
-    "MCP_API_KEY",
-    "MYSQL_HOST",
-    "MYSQL_USER",
-    "MYSQL_PASSWORD",
-    "MYSQL_DATABASE",
+    "MCP_API_KEY",       # key Claude uses to call this server
+    "BACKEND_URL",       # base URL of the REST API, e.g. http://127.0.0.1:8001
+    "INTERNAL_API_KEY",  # key this server uses to call the REST API
 ]
 missing = [name for name in REQUIRED_ENV if not os.getenv(name)]
 if missing:
@@ -43,9 +64,8 @@ if missing:
 if len(os.environ["MCP_API_KEY"]) < 32:
     sys.exit("MCP_API_KEY must be at least 32 characters long.")
 
-mcp = MCPServer("Employee Server")
-
-READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+BACKEND_URL = os.environ["BACKEND_URL"].rstrip("/")
+INTERNAL_API_KEY = os.environ["INTERNAL_API_KEY"]
 
 # ---------------------------------------------------------------------------
 # Auth0 configuration (used for ChatGPT sign-in)
@@ -70,20 +90,15 @@ if not (AUTH0_DOMAIN and AUDIENCES and PUBLIC_URL):
 # Scopes that Auth0 users (ChatGPT) can be granted.
 # Which of these a given person actually receives is decided in Auth0 by the
 # roles assigned to that user (RBAC), not by this list.
-SCOPES_SUPPORTED = ["read:employees", "read:leave_balances", "manage:files"]
+SCOPES_SUPPORTED = ["read:employees", "read:leave_balances"]
 
 # Which scope each tool needs when the caller signed in through Auth0.
+# Keys are the REST API's operation_ids (= the generated tool names).
 # Callers using the static API key (Claude) are not subject to this map.
 # Tools that are not listed here are denied for Auth0 users.
-# Only users whose Auth0 role includes "manage:files" can use the file tools.
 TOOL_SCOPES = {
     "list_employees": "read:employees",
     "get_employee_leave_balance": "read:leave_balances",
-    "list_files": "manage:files",
-    "read_file": "manage:files",
-    "create_file": "manage:files",
-    "update_file": "manage:files",
-    "delete_file": "manage:files",
 }
 
 _jwks = (
@@ -126,7 +141,7 @@ def denied_tool(claims: dict, body: bytes) -> str | None:
     try:
         payload = json.loads(body)
     except ValueError:
-        return None  # not JSON: let the MCP SDK reject it
+        return None  # not JSON: let the MCP layer reject it
 
     granted = token_scopes(claims)
     messages = payload if isinstance(payload, list) else [payload]
@@ -161,207 +176,78 @@ async def read_body(receive) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# Database
+# Build the tools from the REST API's OpenAPI spec
 # ---------------------------------------------------------------------------
-def get_db_connection():
-    return pymysql.connect(
-        host=os.environ["MYSQL_HOST"],
-        port=int(os.getenv("MYSQL_PORT", "3306")),
-        user=os.environ["MYSQL_USER"],
-        password=os.environ["MYSQL_PASSWORD"],
-        database=os.environ["MYSQL_DATABASE"],
-        cursorclass=DictCursor,
-        connect_timeout=5,
-        # Many managed MySQL services require TLS. Set MYSQL_SSL_CA to the
-        # path of the provider's CA certificate if yours does.
-        ssl_ca=os.getenv("MYSQL_SSL_CA") or None,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Employee tools (read-only). The file tools further down are optional.
-# ---------------------------------------------------------------------------
-@mcp.tool(annotations=READ_ONLY)
-def get_employee_leave_balance(employee_id: str) -> str:
-    """Retrieve an employee's casual, sick and earned leave balances."""
-    employee_id = employee_id.strip()
-
-    if not employee_id:
-        return "Employee ID cannot be empty."
-
-    connection = None
-
-    try:
-        connection = get_db_connection()
-
-        with connection.cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT
-                    e.employee_id,
-                    e.employee_name,
-                    l.casual_leave,
-                    l.sick_leave,
-                    l.earned_leave
-                FROM employees e
-                JOIN leave_balances l
-                    ON e.employee_id = l.employee_id
-                WHERE e.employee_id = %s
-                """,
-                (employee_id,),
+def load_openapi_spec(attempts: int = 10, delay: float = 3.0) -> dict:
+    """Download the spec from the REST API. Retries, because on a fresh deploy
+    the REST API may still be starting."""
+    url = f"{BACKEND_URL}/openapi.json"
+    last_error = None
+    for attempt in range(1, attempts + 1):
+        try:
+            response = http_lib.get(
+                url, headers={"X-Internal-Key": INTERNAL_API_KEY}, timeout=10.0
             )
-            employee = cursor.fetchone()
-
-        if employee is None:
-            return f"No leave balance found for employee: {employee_id}"
-
-        total_leaves = (
-            employee["casual_leave"]
-            + employee["sick_leave"]
-            + employee["earned_leave"]
-        )
-
-        return (
-            f"Employee ID: {employee['employee_id']}\n"
-            f"Employee Name: {employee['employee_name']}\n\n"
-            f"Casual Leave: {employee['casual_leave']}\n"
-            f"Sick Leave: {employee['sick_leave']}\n"
-            f"Earned Leave: {employee['earned_leave']}\n"
-            f"Total Available Leaves: {total_leaves}"
-        )
-
-    except pymysql.MySQLError as error:
-        print(f"MySQL error: {error}", file=sys.stderr)
-        return "Unable to retrieve leave balance due to a database error."
-
-    finally:
-        if connection:
-            connection.close()
-
-
-@mcp.tool(annotations=READ_ONLY)
-def list_employees() -> str:
-    """List all employees with their IDs and leave balances."""
-    connection = None
-
-    try:
-        connection = get_db_connection()
-
-        with connection.cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT
-                    e.employee_id,
-                    e.employee_name,
-                    l.casual_leave,
-                    l.sick_leave,
-                    l.earned_leave
-                FROM employees e
-                LEFT JOIN leave_balances l
-                    ON e.employee_id = l.employee_id
-                ORDER BY e.employee_id
-                """
+            response.raise_for_status()
+            return response.json()
+        except Exception as error:  # noqa: BLE001 - any failure means "retry"
+            last_error = error
+            print(
+                f"Waiting for the REST API ({attempt}/{attempts}): {error!r}",
+                file=sys.stderr,
             )
-            rows = cursor.fetchall()
+            time.sleep(delay)
+    sys.exit(f"Could not load the OpenAPI spec from {url}: {last_error!r}")
 
-        if not rows:
-            return "No employees found."
 
-        return "\n".join(
-            f"{r['employee_id']} | {r['employee_name']} | "
-            f"casual={r['casual_leave']}, sick={r['sick_leave']}, "
-            f"earned={r['earned_leave']}"
-            for r in rows
+openapi_spec = load_openapi_spec()
+
+# Every call a generated tool makes goes through this client, which adds the
+# internal key. The timeout also applies to tool calls.
+backend_client = http_lib.AsyncClient(
+    base_url=BACKEND_URL,
+    headers={"X-Internal-Key": INTERNAL_API_KEY},
+    timeout=10.0,
+)
+
+mcp = FastMCP.from_openapi(
+    openapi_spec=openapi_spec,
+    client=backend_client,
+    name="Employee Server",
+    # Every endpoint becomes a tool (spelled out so older FastMCP versions,
+    # which turned some GET endpoints into "resources", behave the same way).
+    # To keep an endpoint OFF the tool list, add a RouteMap before this one:
+    #   RouteMap(methods=["DELETE"], pattern=r".*", mcp_type=MCPType.EXCLUDE)
+    route_maps=[RouteMap(methods="*", pattern=r".*", mcp_type=MCPType.TOOL)],
+    # Do not show callers the REST API's raw error details
+    mask_error_details=True,
+)
+
+# Startup report: which tools exist, and which ones ChatGPT sign-ins can use
+_operation_ids = sorted(
+    {
+        operation["operationId"]
+        for path_item in openapi_spec.get("paths", {}).values()
+        for method, operation in path_item.items()
+        if method in {"get", "post", "put", "patch", "delete"}
+        and isinstance(operation, dict)
+        and operation.get("operationId")
+    }
+)
+print(f"Tools generated from the REST API: {_operation_ids}", file=sys.stderr)
+for _name in _operation_ids:
+    if _name not in TOOL_SCOPES:
+        print(
+            f"WARNING: tool '{_name}' has no entry in TOOL_SCOPES, so ChatGPT "
+            "sign-ins cannot use it (the API key still can).",
+            file=sys.stderr,
         )
 
-    except pymysql.MySQLError as error:
-        # Log details server-side; do not leak them to callers
-        print(f"MySQL error: {error}", file=sys.stderr)
-        return "Unable to list employees due to a database error."
 
-    finally:
-        if connection:
-            connection.close()
-
-
-# ---------------------------------------------------------------------------
-# File tools (optional)
-# Off by default because they let callers read, change and delete files on the
-# server. Set ENABLE_FILE_TOOLS=true to turn them on. Callers who signed in
-# through Auth0 (ChatGPT) cannot use them unless granted "manage:files";
-# callers with the API key (Claude) can.
-# Note: on most cloud hosts the disk is wiped on every redeploy unless you
-# attach a persistent volume and point MCP_SHARED_DIR at it.
-# ---------------------------------------------------------------------------
-if os.getenv("ENABLE_FILE_TOOLS", "false").lower() == "true":
-    BASE_DIR = Path(os.getenv("MCP_SHARED_DIR", HERE.parent / "mcp_shared")).resolve()
-    BASE_DIR.mkdir(parents=True, exist_ok=True)
-
-    def get_safe_path(filename: str) -> Path:
-        """Resolve a filename and prevent access outside the shared directory."""
-        file_path = (BASE_DIR / filename).resolve()
-
-        if not file_path.is_relative_to(BASE_DIR):
-            raise ValueError("Access outside the shared directory is not allowed.")
-
-        return file_path
-
-    @mcp.tool(annotations=READ_ONLY)
-    def list_files() -> str:
-        """List all files in the permitted shared directory."""
-        files = [item.name for item in BASE_DIR.iterdir() if item.is_file()]
-
-        if not files:
-            return "No files found."
-
-        return "\n".join(files)
-
-    @mcp.tool(annotations=READ_ONLY)
-    def read_file(filename: str) -> str:
-        """Read the contents of an existing file."""
-        file_path = get_safe_path(filename)
-
-        if not file_path.is_file():
-            return f"File not found: {filename}"
-
-        return file_path.read_text(encoding="utf-8")
-
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
-    def create_file(filename: str, content: str) -> str:
-        """Create a new file with the provided content."""
-        file_path = get_safe_path(filename)
-
-        if file_path.exists():
-            return f"File already exists: {filename}"
-
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-        file_path.write_text(content, encoding="utf-8")
-
-        return f"File created successfully: {filename}"
-
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))
-    def update_file(filename: str, content: str) -> str:
-        """Replace the complete contents of an existing file."""
-        file_path = get_safe_path(filename)
-
-        if not file_path.is_file():
-            return f"File not found: {filename}"
-
-        file_path.write_text(content, encoding="utf-8")
-
-        return f"File updated successfully: {filename}"
-
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))
-    def delete_file(filename: str) -> str:
-        """Delete an existing file."""
-        file_path = get_safe_path(filename)
-
-        if not file_path.is_file():
-            return f"File not found: {filename}"
-
-        file_path.unlink()
-
-        return f"File deleted successfully: {filename}"
+@mcp.custom_route("/health", methods=["GET"])
+async def health(request):
+    """Liveness check used by the hosting platform."""
+    return JSONResponse({"status": "ok"})
 
 
 # ---------------------------------------------------------------------------
@@ -388,6 +274,11 @@ class AuthMiddleware:
             return
 
         path = scope["path"]
+
+        # Public liveness check (no data, no auth)
+        if path == "/health":
+            await self.app(scope, receive, send)
+            return
 
         # Public OAuth discovery document (must NOT require auth)
         if path.startswith("/.well-known/oauth-protected-resource"):
@@ -469,269 +360,12 @@ class AuthMiddleware:
         await self.app(scope, receive, send)
 
 
-# The MCP endpoint is served at /mcp.
-# SDK 2.x rejects any Host header other than localhost unless told otherwise
-# (421 "Invalid Host header"). This server is public and every request must
-# carry an API key or Auth0 token, so the Host check is switched off.
-security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
-app = AuthMiddleware(
-    mcp.streamable_http_app(transport_security=security),
-    os.environ["MCP_API_KEY"],
-)
+# The MCP endpoint is served at /mcp. Lifespan events pass straight through
+# the middleware to FastMCP's own app, which needs them to start.
+mcp_app = mcp.http_app(path="/mcp")
+app = AuthMiddleware(mcp_app, os.environ["MCP_API_KEY"])
 
 
 if __name__ == "__main__":
     # Hosting platforms usually provide the port in the PORT variable
     uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
-# import os
-# import sys
-# from pathlib import Path
-
-# import pymysql
-# from dotenv import load_dotenv  # pip install python-dotenv
-# from mcp.server.mcpserver import MCPServer
-# from pymysql.cursors import DictCursor
-
-# # ---------------------------------------------------------------------------
-# # Load environment variables from .env.docker
-# # Looks next to this file first, then one folder up.
-# # override=True makes these values win over any placeholder already set
-# # (for example "your_mysql_user" coming from an MCP client config).
-# # ---------------------------------------------------------------------------
-# HERE = Path(__file__).resolve().parent
-# ENV_CANDIDATES = [HERE / ".env.docker", HERE.parent / ".env.docker"]
-
-# for env_file in ENV_CANDIDATES:
-#     if env_file.is_file():
-#         load_dotenv(env_file, override=True)
-#         print(f"Loaded env file: {env_file}", file=sys.stderr)
-#         break
-# else:
-#     print(
-#         f"WARNING: .env.docker not found in: {[str(p) for p in ENV_CANDIDATES]}",
-#         file=sys.stderr,
-#     )
-
-# mcp = MCPServer("Filesystem Server")
-
-# BASE_DIR = Path(__file__).resolve().parent.parent / "mcp_shared"
-# BASE_DIR.mkdir(exist_ok=True)
-
-
-# def get_safe_path(filename: str) -> Path:
-#     """
-#     Resolve a filename and prevent access outside mcp_shared.
-#     """
-#     file_path = (BASE_DIR / filename).resolve()
-
-#     if not file_path.is_relative_to(BASE_DIR.resolve()):
-#         raise ValueError("Access outside the shared directory is not allowed.")
-
-#     return file_path
-
-
-# @mcp.tool()
-# def list_files() -> str:
-#     """List all files in the permitted shared directory."""
-#     files = [item.name for item in BASE_DIR.iterdir() if item.is_file()]
-
-#     if not files:
-#         return "No files found."
-
-#     return "\n".join(files)
-
-
-# @mcp.tool()
-# def read_file(filename: str) -> str:
-#     """Read the contents of an existing file."""
-#     file_path = get_safe_path(filename)
-
-#     if not file_path.is_file():
-#         return f"File not found: {filename}"
-
-#     return file_path.read_text(encoding="utf-8")
-
-
-# @mcp.tool()
-# def create_file(filename: str, content: str) -> str:
-#     """Create a new file with the provided content."""
-#     file_path = get_safe_path(filename)
-
-#     if file_path.exists():
-#         return f"File already exists: {filename}"
-
-#     file_path.parent.mkdir(parents=True, exist_ok=True)
-#     file_path.write_text(content, encoding="utf-8")
-
-#     return f"File created successfully: {filename}"
-
-
-# @mcp.tool()
-# def update_file(filename: str, content: str) -> str:
-#     """Replace the complete contents of an existing file."""
-#     file_path = get_safe_path(filename)
-
-#     if not file_path.is_file():
-#         return f"File not found: {filename}"
-
-#     file_path.write_text(content, encoding="utf-8")
-
-#     return f"File updated successfully: {filename}"
-
-
-# @mcp.tool()
-# def delete_file(filename: str) -> str:
-#     """Delete an existing file."""
-#     file_path = get_safe_path(filename)
-
-#     if not file_path.is_file():
-#         return f"File not found: {filename}"
-
-#     file_path.unlink()
-
-#     return f"File deleted successfully: {filename}"
-
-
-# def get_db_connection():
-#     user = os.getenv("MYSQL_USER")
-#     password = os.getenv("MYSQL_PASSWORD")
-
-#     # Fail early with a clear message if credentials are missing or placeholders
-#     if not user or not password or user == "your_mysql_user":
-#         raise RuntimeError(
-#             f"MySQL credentials not loaded correctly (user={user!r}). "
-#             "Check that .env.docker exists and has MYSQL_USER / MYSQL_PASSWORD."
-#         )
-
-#     return pymysql.connect(
-#         host=os.getenv("MYSQL_HOST", "127.0.0.1"),
-#         port=int(os.getenv("MYSQL_PORT", "3306")),
-#         user=user,
-#         password=password,
-#         database=os.getenv("MYSQL_DATABASE", "employee_db"),
-#         cursorclass=DictCursor,
-#         connect_timeout=5,
-#     )
-
-
-# @mcp.tool()
-# def get_employee_leave_balance(employee_id: str) -> str:
-#     """
-#     Retrieve an employee's casual, sick and earned leave balances.
-#     """
-#     employee_id = employee_id.strip()
-
-#     if not employee_id:
-#         return "Employee ID cannot be empty."
-
-#     connection = None
-
-#     try:
-#         connection = get_db_connection()
-
-#         with connection.cursor() as cursor:
-#             query = """
-#                 SELECT
-#                     e.employee_id,
-#                     e.employee_name,
-#                     l.casual_leave,
-#                     l.sick_leave,
-#                     l.earned_leave
-#                 FROM employees e
-#                 JOIN leave_balances l
-#                     ON e.employee_id = l.employee_id
-#                 WHERE e.employee_id = %s
-#             """
-#             cursor.execute(query, (employee_id,))
-#             employee = cursor.fetchone()
-
-#         if employee is None:
-#             return f"No leave balance found for employee: {employee_id}"
-
-#         total_leaves = (
-#             employee["casual_leave"]
-#             + employee["sick_leave"]
-#             + employee["earned_leave"]
-#         )
-
-#         return (
-#             f"Employee ID: {employee['employee_id']}\n"
-#             f"Employee Name: {employee['employee_name']}\n\n"
-#             f"Casual Leave: {employee['casual_leave']}\n"
-#             f"Sick Leave: {employee['sick_leave']}\n"
-#             f"Earned Leave: {employee['earned_leave']}\n"
-#             f"Total Available Leaves: {total_leaves}"
-#         )
-
-#     except RuntimeError as error:
-#         print(f"Config error: {error}", file=sys.stderr)
-#         return f"Configuration error: {error}"
-
-#     except pymysql.MySQLError as error:
-#         # stdout is reserved for MCP messages in stdio mode
-#         print(f"MySQL error: {error}", file=sys.stderr)
-#         return "Unable to retrieve leave balance due to a database error."
-
-#     finally:
-#         if connection:
-#             connection.close()
-
-
-# @mcp.tool()
-# def list_employees() -> str:
-#     """List all employees with their IDs and leave balances."""
-
-#     connection = None
-
-#     try:
-#         connection = get_db_connection()
-
-#         with connection.cursor() as cursor:
-#             cursor.execute(
-#                 """
-#                 SELECT
-#                     e.employee_id,
-#                     e.employee_name,
-#                     l.casual_leave,
-#                     l.sick_leave,
-#                     l.earned_leave
-#                 FROM employees e
-#                 LEFT JOIN leave_balances l
-#                     ON e.employee_id = l.employee_id
-#                 ORDER BY e.employee_id
-#                 """
-#             )
-#             rows = cursor.fetchall()
-
-#         if not rows:
-#             return "No employees found."
-
-#         lines = []
-#         for r in rows:
-#             lines.append(
-#                 f"{r['employee_id']} | {r['employee_name']} | "
-#                 f"casual={r['casual_leave']}, sick={r['sick_leave']}, "
-#                 f"earned={r['earned_leave']}"
-#             )
-
-#         return "\n".join(lines)
-
-#     except RuntimeError as error:
-#         print(f"Config error: {error}", file=sys.stderr)
-#         return f"Configuration error: {error}"
-
-#     except pymysql.MySQLError as error:
-#         print(f"MySQL error: {error}", file=sys.stderr)
-#         return f"Database error: {error}"
-
-#     finally:
-#         if connection:
-#             connection.close()
-
-
-# if __name__ == "__main__":
-#     # Choose transport by environment variable
-#     if os.getenv("MCP_TRANSPORT", "http") == "stdio":
-#         mcp.run(transport="stdio")  # Claude Desktop
-#     else:
-#         mcp.run(transport="streamable-http", host="0.0.0.0", port=8000)  # Q&A app

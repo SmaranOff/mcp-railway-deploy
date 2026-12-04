@@ -1,9 +1,4 @@
-mcp==2.3.0
-PyMySQL==1.1.1
-python-dotenv
+fastmcp==4.2.5
+pyjwt[crypto]
 uvicorn
-starlette
-python-jose[cryptography]
-PyJWT
-requests
-authlib
+python-dotenv

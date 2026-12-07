@@ -18,11 +18,12 @@ import os
 import secrets
 import sys
 from pathlib import Path
+from typing import Literal
 
 import pymysql
 import uvicorn
 from dotenv import load_dotenv  # pip install python-dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException, Path as PathParam
+from fastapi import Depends, FastAPI, Header, HTTPException, Path as PathParam, Query
 from pydantic import BaseModel
 from pymysql.cursors import DictCursor
 
@@ -106,6 +107,18 @@ class EmployeeLeave(BaseModel):
 
 class EmployeeLeaveDetail(EmployeeLeave):
     total_leaves: Number
+
+
+class LeaveTypeSummary(BaseModel):
+    total_days: Number
+    average_days: Number
+
+
+class LeaveSummary(BaseModel):
+    employee_count: int
+    casual: LeaveTypeSummary
+    sick: LeaveTypeSummary
+    earned: LeaveTypeSummary
 
 
 # ---------------------------------------------------------------------------
@@ -245,6 +258,167 @@ def get_employee_leave_balance(
     finally:
         if connection:
             connection.close()
+
+
+# ---------------------------------------------------------------------------
+# Small helpers used by the endpoints below
+# ---------------------------------------------------------------------------
+# Leave type (as the AI sends it) -> database column. The column name that goes
+# into SQL always comes from this dictionary, never from user input.
+LEAVE_COLUMNS = {
+    "casual": "casual_leave",
+    "sick": "sick_leave",
+    "earned": "earned_leave",
+}
+LeaveType = Literal["casual", "sick", "earned"]
+
+
+def run_query(sql: str, params: tuple = ()) -> list[dict]:
+    """Run one SELECT and return all rows. Database errors become a generic 503."""
+    connection = None
+    try:
+        connection = get_db_connection()
+        with connection.cursor() as cursor:
+            cursor.execute(sql, params)
+            return cursor.fetchall()
+    except pymysql.MySQLError as error:
+        # Log details server-side; do not leak them to callers
+        print(f"MySQL error: {error}", file=sys.stderr)
+        raise HTTPException(status_code=503, detail="Database error") from error
+    finally:
+        if connection:
+            connection.close()
+
+
+def to_employee_leave(row: dict) -> EmployeeLeave:
+    return EmployeeLeave(
+        employee_id=str(row["employee_id"]),
+        employee_name=row["employee_name"],
+        casual_leave=row["casual_leave"],
+        sick_leave=row["sick_leave"],
+        earned_leave=row["earned_leave"],
+    )
+
+
+# ---------------------------------------------------------------------------
+# More endpoints (each one also becomes an MCP tool)
+# ---------------------------------------------------------------------------
+@app.get(
+    "/employees/search",
+    operation_id="search_employees",
+    summary="Find employees by name",
+    response_model=list[EmployeeLeave],
+    dependencies=[Depends(require_internal_key)],
+)
+def search_employees(
+    name: str = Query(
+        description="Full or partial employee name. Not case-sensitive. At least 2 characters."
+    ),
+):
+    """Find employees whose name contains the given text, and return their
+    employee IDs and leave balances (at most 25 matches). Use this whenever you
+    only have an employee's name and need their ID."""
+    text = name.strip()
+    if len(text) < 2:
+        raise HTTPException(status_code=400, detail="Name must be at least 2 characters")
+
+    # Escape LIKE wildcards so the text is matched literally
+    escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    rows = run_query(
+        """
+        SELECT
+            e.employee_id,
+            e.employee_name,
+            l.casual_leave,
+            l.sick_leave,
+            l.earned_leave
+        FROM employees e
+        LEFT JOIN leave_balances l
+            ON e.employee_id = l.employee_id
+        WHERE e.employee_name LIKE %s
+        ORDER BY e.employee_name
+        LIMIT 25
+        """,
+        (f"%{escaped}%",),
+    )
+    return [to_employee_leave(r) for r in rows]
+
+
+@app.get(
+    "/leave/low-balance",
+    operation_id="find_employees_low_on_leave",
+    summary="Find employees running low on one type of leave",
+    response_model=list[EmployeeLeave],
+    dependencies=[Depends(require_internal_key)],
+)
+def find_employees_low_on_leave(
+    leave_type: LeaveType = Query(
+        description="Which leave to check: casual, sick or earned."
+    ),
+    max_days: float = Query(
+        ge=0,
+        le=365,
+        description="Return employees who have this many days or fewer left of that leave type.",
+    ),
+):
+    """List employees whose balance of one leave type (casual, sick or earned)
+    is at or below a number of days, lowest balance first (at most 100 rows).
+    Use this to answer questions like "who is almost out of casual leave?"."""
+    column = LEAVE_COLUMNS[leave_type]  # safe: chosen from our own dictionary
+
+    rows = run_query(
+        f"""
+        SELECT
+            e.employee_id,
+            e.employee_name,
+            l.casual_leave,
+            l.sick_leave,
+            l.earned_leave
+        FROM employees e
+        JOIN leave_balances l
+            ON e.employee_id = l.employee_id
+        WHERE l.{column} <= %s
+        ORDER BY l.{column}, e.employee_id
+        LIMIT 100
+        """,
+        (max_days,),
+    )
+    return [to_employee_leave(r) for r in rows]
+
+
+@app.get(
+    "/leave/summary",
+    operation_id="get_leave_summary",
+    summary="Company-wide leave totals and averages",
+    response_model=LeaveSummary,
+    dependencies=[Depends(require_internal_key)],
+)
+def get_leave_summary():
+    """Get company-wide leave statistics: how many employees have a leave
+    balance on record, and the total and average days remaining for casual,
+    sick and earned leave. Use this for overview questions rather than
+    listing every employee."""
+    rows = run_query(
+        """
+        SELECT
+            COUNT(*)                                   AS employee_count,
+            COALESCE(SUM(casual_leave), 0)             AS casual_total,
+            ROUND(COALESCE(AVG(casual_leave), 0), 2)   AS casual_avg,
+            COALESCE(SUM(sick_leave), 0)               AS sick_total,
+            ROUND(COALESCE(AVG(sick_leave), 0), 2)     AS sick_avg,
+            COALESCE(SUM(earned_leave), 0)             AS earned_total,
+            ROUND(COALESCE(AVG(earned_leave), 0), 2)   AS earned_avg
+        FROM leave_balances
+        """
+    )
+    r = rows[0]
+    return LeaveSummary(
+        employee_count=r["employee_count"],
+        casual=LeaveTypeSummary(total_days=r["casual_total"], average_days=r["casual_avg"]),
+        sick=LeaveTypeSummary(total_days=r["sick_total"], average_days=r["sick_avg"]),
+        earned=LeaveTypeSummary(total_days=r["earned_total"], average_days=r["earned_avg"]),
+    )
 
 
 if __name__ == "__main__":

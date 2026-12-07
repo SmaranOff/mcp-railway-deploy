@@ -99,6 +99,9 @@ SCOPES_SUPPORTED = ["read:employees", "read:leave_balances"]
 TOOL_SCOPES = {
     "list_employees": "read:employees",
     "get_employee_leave_balance": "read:leave_balances",
+    "search_employees": "read:employees",
+    "find_employees_low_on_leave": "read:leave_balances",
+    "get_leave_summary": "read:leave_balances",
 }
 
 _jwks = (

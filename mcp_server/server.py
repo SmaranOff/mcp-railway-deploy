@@ -10,6 +10,14 @@ forwarded to the REST API, which runs the real business logic.
 To add or change a tool: change the REST API (api.py) and redeploy both
 services. Nothing here needs to change, except TOOL_SCOPES if the new
 endpoint should be usable by ChatGPT sign-ins.
+
+Ways in:
+  * Personal API key (Claude):  "emk_<id>_<secret>", one per person, checked
+    against the api_keys table (only a hash is stored there).
+  * Auth0 access token (ChatGPT): verified, and limited by TOOL_SCOPES.
+  * Shared API key (legacy): works only while ALLOW_SHARED_KEY=true. Turn it
+    off once everyone has a personal key.
+Every tool call and every rejected request writes one JSON log line to stdout.
 """
 
 import asyncio
@@ -26,6 +34,13 @@ from dotenv import load_dotenv  # pip install python-dotenv
 from fastmcp import FastMCP
 from jwt import PyJWKClient
 from starlette.responses import JSONResponse
+
+try:
+    from mcp_server.audit import log_call
+    from mcp_server.keystore import verify_key
+except ImportError:
+    from audit import log_call
+    from keystore import verify_key
 
 # FastMCP 4 uses httpx2; FastMCP 2.x / 3.x use httpx. Use whichever is present.
 try:
@@ -52,17 +67,36 @@ for env_file in (HERE / ".env.docker", HERE.parent / ".env.docker"):
         print(f"Loaded env file: {env_file}", file=sys.stderr)
         break
 
+# While true, the old shared MCP_API_KEY still works next to personal keys.
+# Set to "false" (and delete MCP_API_KEY) once everyone has a personal key.
+ALLOW_SHARED_KEY = os.getenv("ALLOW_SHARED_KEY", "true").lower() == "true"
+
 REQUIRED_ENV = [
-    "MCP_API_KEY",       # key Claude uses to call this server
     "BACKEND_URL",       # base URL of the REST API, e.g. http://127.0.0.1:8001
     "INTERNAL_API_KEY",  # key this server uses to call the REST API
 ]
+if ALLOW_SHARED_KEY:
+    REQUIRED_ENV.append("MCP_API_KEY")  # legacy shared key Claude uses today
 missing = [name for name in REQUIRED_ENV if not os.getenv(name)]
 if missing:
     sys.exit(f"Missing required environment variables: {', '.join(missing)}")
 
-if len(os.environ["MCP_API_KEY"]) < 32:
+MCP_API_KEY = os.getenv("MCP_API_KEY", "")
+if MCP_API_KEY and len(MCP_API_KEY) < 32:
     sys.exit("MCP_API_KEY must be at least 32 characters long.")
+
+# Database settings for the personal-key table (limited DB user, see schema.sql)
+_missing_key_db = [
+    name
+    for name in ("KEYS_DB_HOST", "KEYS_DB_USER", "KEYS_DB_PASSWORD", "KEYS_DB_NAME")
+    if not os.getenv(name)
+]
+if _missing_key_db:
+    print(
+        f"WARNING: {', '.join(_missing_key_db)} not set; personal API keys "
+        "cannot be checked and will be refused.",
+        file=sys.stderr,
+    )
 
 BACKEND_URL = os.environ["BACKEND_URL"].rstrip("/")
 INTERNAL_API_KEY = os.environ["INTERNAL_API_KEY"]
@@ -83,7 +117,7 @@ ENFORCE_SCOPES = os.getenv("ENFORCE_SCOPES", "true").lower() != "false"
 
 if not (AUTH0_DOMAIN and AUDIENCES and PUBLIC_URL):
     print(
-        "WARNING: Auth0 not fully configured; only the API key will work.",
+        "WARNING: Auth0 not fully configured; only API keys will work.",
         file=sys.stderr,
     )
 
@@ -94,7 +128,7 @@ SCOPES_SUPPORTED = ["read:employees", "read:leave_balances"]
 
 # Which scope each tool needs when the caller signed in through Auth0.
 # Keys are the REST API's operation_ids (= the generated tool names).
-# Callers using the static API key (Claude) are not subject to this map.
+# Callers using an API key (Claude) are not subject to this map.
 # Tools that are not listed here are denied for Auth0 users.
 TOOL_SCOPES = {
     "list_employees": "read:employees",
@@ -131,6 +165,16 @@ def verify_auth0_jwt(token: str) -> dict | None:
         return None
 
 
+def check_personal_key(key: str) -> dict | None:
+    """Look the key up in the database. If the database cannot be reached the
+    key is refused (never allowed)."""
+    try:
+        return verify_key(key)
+    except Exception as error:  # noqa: BLE001
+        print(f"Personal key check failed: {error!r}", file=sys.stderr)
+        return None
+
+
 def token_scopes(claims: dict) -> set[str]:
     """Collect granted scopes from the 'scope' string and 'permissions' list."""
     granted = set((claims.get("scope") or "").split())
@@ -163,6 +207,22 @@ def denied_tool(claims: dict, body: bytes) -> str | None:
             )
             return tool or "<unknown>"
     return None
+
+
+def tool_names(body: bytes) -> list[str]:
+    """Names of the tools called in a JSON-RPC request body (for the log)."""
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return []
+    messages = payload if isinstance(payload, list) else [payload]
+    names = []
+    for message in messages:
+        if isinstance(message, dict) and message.get("method") == "tools/call":
+            params = message.get("params")
+            if isinstance(params, dict) and params.get("name"):
+                names.append(str(params["name"]))
+    return names
 
 
 async def read_body(receive) -> bytes:
@@ -242,7 +302,7 @@ for _name in _operation_ids:
     if _name not in TOOL_SCOPES:
         print(
             f"WARNING: tool '{_name}' has no entry in TOOL_SCOPES, so ChatGPT "
-            "sign-ins cannot use it (the API key still can).",
+            "sign-ins cannot use it (API keys still can).",
             file=sys.stderr,
         )
 
@@ -254,18 +314,20 @@ async def health(request):
 
 
 # ---------------------------------------------------------------------------
-# Authentication and authorization
+# Authentication, authorization and audit logging
 # Pure ASGI middleware (not BaseHTTPMiddleware) so streaming responses work.
 #
-# Two ways in:
-#   1. Static API key (Claude): "Authorization: Bearer <key>" or
-#      "x-api-key: <key>". Full access to every tool.
+# Ways in:
+#   1. Personal API key (Claude): "Authorization: Bearer emk_..." or
+#      "x-api-key: emk_...". Looked up in the api_keys table. Full access to
+#      every tool; revoke it to cut that person off immediately.
 #   2. Auth0 access token (ChatGPT): "Authorization: Bearer <jwt>". The token
 #      is verified, and each tool call is allowed only if the token carries
 #      the scope listed for that tool in TOOL_SCOPES.
+#   3. Shared API key (legacy, only while ALLOW_SHARED_KEY=true).
 # ---------------------------------------------------------------------------
 class AuthMiddleware:
-    """Accepts either the static API key (Claude) or an Auth0 JWT (ChatGPT)."""
+    """Checks who is calling, enforces Auth0 scopes, and logs every tool call."""
 
     def __init__(self, app, api_key: str):
         self.app = app
@@ -297,23 +359,50 @@ class AuthMiddleware:
             return
 
         headers = {k.lower(): v for k, v in scope["headers"]}
+
+        # Client address: Railway's edge sets X-Real-IP. For Claude/ChatGPT
+        # connectors this is the vendor's server, not the person.
+        ip = headers.get(b"x-real-ip", b"").decode(errors="ignore") or (
+            (scope.get("client") or ("",))[0]
+        )
+
         supplied = headers.get(b"x-api-key", b"")
         auth = headers.get(b"authorization", b"")
         if auth[:7].lower() == b"bearer ":
             supplied = auth[7:].strip()
 
-        authorized = False
-        claims = None  # set only for Auth0 callers
+        identity = None  # who is calling
+        claims = None    # set only for Auth0 callers
         if supplied:
-            if secrets.compare_digest(supplied, self.api_key):
-                authorized = True  # Claude: full access
-            elif supplied.count(b".") == 2:  # looks like a JWT
+            if supplied.startswith(b"emk_"):  # personal API key (Claude)
+                found = await asyncio.to_thread(
+                    check_personal_key, supplied.decode(errors="ignore")
+                )
+                if found:
+                    identity = {
+                        "auth": "api_key",
+                        "owner": found["owner"],
+                        "customer": found["customer"],
+                    }
+            elif (
+                ALLOW_SHARED_KEY
+                and self.api_key
+                and secrets.compare_digest(supplied, self.api_key)
+            ):
+                identity = {"auth": "shared_key", "owner": "shared-key", "customer": None}
+            elif supplied.count(b".") == 2:  # looks like a JWT (ChatGPT)
                 claims = await asyncio.to_thread(
                     verify_auth0_jwt, supplied.decode(errors="ignore")
                 )
-                authorized = claims is not None  # ChatGPT
+                if claims is not None:
+                    identity = {
+                        "auth": "auth0",
+                        "owner": claims.get("sub", "unknown"),
+                        "customer": None,
+                    }
 
-        if not authorized:
+        if identity is None:
+            log_call(tool=None, auth_type=None, owner=None, ip=ip, status="unauthorized")
             response = JSONResponse(
                 {"error": "unauthorized"},
                 status_code=401,
@@ -328,24 +417,43 @@ class AuthMiddleware:
             await response(scope, receive, send)
             return
 
-        # Per-tool scope enforcement for Auth0 callers (API-key callers skip it)
-        if claims is not None and ENFORCE_SCOPES and scope["method"] == "POST":
+        if scope["method"] == "POST":
             body = await read_body(receive)
-            blocked = denied_tool(claims, body)
 
-            if blocked is not None:
-                response = JSONResponse(
-                    {
-                        "error": "insufficient_scope",
-                        "message": f"Your sign-in is not allowed to use '{blocked}'.",
-                    },
-                    status_code=403,
-                    headers={
-                        "WWW-Authenticate": 'Bearer error="insufficient_scope"'
-                    },
+            # Per-tool scope enforcement for Auth0 callers (API-key callers skip it)
+            if claims is not None and ENFORCE_SCOPES:
+                blocked = denied_tool(claims, body)
+                if blocked is not None:
+                    log_call(
+                        tool=blocked,
+                        auth_type=identity["auth"],
+                        owner=identity["owner"],
+                        customer=identity["customer"],
+                        ip=ip,
+                        status="forbidden",
+                    )
+                    response = JSONResponse(
+                        {
+                            "error": "insufficient_scope",
+                            "message": f"Your sign-in is not allowed to use '{blocked}'.",
+                        },
+                        status_code=403,
+                        headers={"WWW-Authenticate": 'Bearer error="insufficient_scope"'},
+                    )
+                    await response(scope, receive, send)
+                    return
+
+            # One log line per tool call ("allowed" = authenticated and
+            # forwarded to the tool, not that the tool itself succeeded)
+            for tool in tool_names(body):
+                log_call(
+                    tool=tool,
+                    auth_type=identity["auth"],
+                    owner=identity["owner"],
+                    customer=identity["customer"],
+                    ip=ip,
+                    status="allowed",
                 )
-                await response(scope, receive, send)
-                return
 
             # Hand the body we consumed back to the MCP app
             replayed = False
@@ -366,7 +474,7 @@ class AuthMiddleware:
 # The MCP endpoint is served at /mcp. Lifespan events pass straight through
 # the middleware to FastMCP's own app, which needs them to start.
 mcp_app = mcp.http_app(path="/mcp")
-app = AuthMiddleware(mcp_app, os.environ["MCP_API_KEY"])
+app = AuthMiddleware(mcp_app, MCP_API_KEY)
 
 
 if __name__ == "__main__":

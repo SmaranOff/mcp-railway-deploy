@@ -2,3 +2,4 @@ fastmcp==4.2.5
 pyjwt[crypto]
 uvicorn
 python-dotenv
+pymysql

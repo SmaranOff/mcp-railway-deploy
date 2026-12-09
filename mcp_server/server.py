@@ -44,6 +44,13 @@ except ImportError:
     from audit import log_call
     from keystore import verify_key
 
+# Lets a tool call see the HTTP request that triggered it, so the caller's own
+# credential can be forwarded to the backend.
+try:
+    from fastmcp.server.dependencies import get_http_request
+except ImportError:
+    get_http_request = None
+
 # FastMCP 4 uses httpx2; FastMCP 2.x / 3.x use httpx. Use whichever is present.
 try:
     import httpx2 as http_lib
@@ -75,7 +82,7 @@ ALLOW_SHARED_KEY = os.getenv("ALLOW_SHARED_KEY", "true").lower() == "true"
 
 REQUIRED_ENV = [
     "BACKEND_URL",       # base URL of the REST API, e.g. http://127.0.0.1:8001
-    "INTERNAL_API_KEY",  # key this server uses to call the REST API
+    "SPEC_API_KEY",      # lets this server read the REST API's /openapi.json
 ]
 if ALLOW_SHARED_KEY:
     REQUIRED_ENV.append("MCP_API_KEY")  # legacy shared key Claude uses today
@@ -101,7 +108,7 @@ if _missing_key_db:
     )
 
 BACKEND_URL = os.environ["BACKEND_URL"].rstrip("/")
-INTERNAL_API_KEY = os.environ["INTERNAL_API_KEY"]
+SPEC_API_KEY = os.environ["SPEC_API_KEY"]  # spec only; opens no business endpoint
 
 # ---------------------------------------------------------------------------
 # Auth0 configuration (used for ChatGPT sign-in)
@@ -251,7 +258,7 @@ def load_openapi_spec(attempts: int = 10, delay: float = 3.0) -> dict:
     for attempt in range(1, attempts + 1):
         try:
             response = http_lib.get(
-                url, headers={"X-Internal-Key": INTERNAL_API_KEY}, timeout=10.0
+                url, headers={"X-Spec-Key": SPEC_API_KEY}, timeout=10.0
             )
             response.raise_for_status()
             return response.json()
@@ -267,12 +274,42 @@ def load_openapi_spec(attempts: int = 10, delay: float = 3.0) -> dict:
 
 openapi_spec = load_openapi_spec()
 
-# Every call a generated tool makes goes through this client, which adds the
-# internal key. The timeout also applies to tool calls.
+if get_http_request is None:
+    sys.exit(
+        "This FastMCP version cannot hand tool calls the caller's request, so the "
+        "caller's credential cannot be forwarded to the backend."
+    )
+
+
+def caller_credential() -> str | None:
+    """The credential (personal key or Auth0 token) of whoever triggered the
+    tool call that is running right now."""
+    try:
+        request = get_http_request()
+    except Exception:  # noqa: BLE001 - no HTTP request in this context
+        return None
+    auth = request.headers.get("authorization", "")
+    if auth[:7].lower() == "bearer ":
+        return auth[7:].strip() or None
+    return request.headers.get("x-api-key") or None
+
+
+async def attach_caller_credential(request) -> None:
+    """Runs before every call to the backend. The backend gets the caller's own
+    credential, never a master key. With no credential the call goes out
+    without one and the backend refuses it."""
+    credential = caller_credential()
+    if credential:
+        request.headers["Authorization"] = f"Bearer {credential}"
+
+
+# Every call a generated tool makes goes through this client. It has no master
+# key; the hook above adds the caller's own credential. The timeout also
+# applies to tool calls.
 backend_client = http_lib.AsyncClient(
     base_url=BACKEND_URL,
-    headers={"X-Internal-Key": INTERNAL_API_KEY},
     timeout=10.0,
+    event_hooks={"request": [attach_caller_credential]},
 )
 
 mcp = FastMCP.from_openapi(

@@ -35,6 +35,8 @@ from fastmcp import FastMCP
 from jwt import PyJWKClient
 from starlette.responses import JSONResponse
 
+# The Dockerfile runs "python -m mcp_server.server", so the helper modules are
+# imported through the package; the fallback covers "python server.py".
 try:
     from mcp_server.audit import log_call
     from mcp_server.keystore import verify_key
@@ -478,5 +480,11 @@ app = AuthMiddleware(mcp_app, MCP_API_KEY)
 
 
 if __name__ == "__main__":
-    # Hosting platforms usually provide the port in the PORT variable
-    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
+    # Behind nginx the bridge listens only on 127.0.0.1:BRIDGE_PORT, so nothing
+    # can reach it without going through nginx. Without those variables it
+    # falls back to the old behaviour (0.0.0.0 and PORT).
+    uvicorn.run(
+        app,
+        host=os.getenv("BRIDGE_HOST", "0.0.0.0"),
+        port=int(os.getenv("BRIDGE_PORT", os.getenv("PORT", "8000"))),
+    )

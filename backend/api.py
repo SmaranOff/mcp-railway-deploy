@@ -11,19 +11,31 @@ How the tools are described to the AI:
   * tool inputs      = path/query parameters, with their descriptions
 Write them for the AI, not just for developers.
 
-Every endpoint except /health needs the header:  X-Internal-Key: <INTERNAL_API_KEY>
+Who may call what:
+  * Business endpoints need the CALLER'S OWN credential, forwarded by the MCP
+    server:  Authorization: Bearer <personal key "emk_..." | Auth0 token>
+    The backend checks it itself, so the MCP server holds no master key.
+  * /openapi.json needs the spec-only key:  X-Spec-Key: <SPEC_API_KEY>
+    (it can read the API description and nothing else)
+  * Legacy: while ALLOW_INTERNAL_KEY=true the old shared X-Internal-Key is
+    still accepted, so the rollout can be done without downtime. Set it to
+    "false" (and delete INTERNAL_API_KEY) when the switch-over is finished.
 """
 
+import hashlib
+import hmac
 import os
 import secrets
 import sys
 from pathlib import Path
 from typing import Literal
 
+import jwt  # pip install "pyjwt[crypto]"
 import pymysql
 import uvicorn
 from dotenv import load_dotenv  # pip install python-dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Path as PathParam, Query
+from jwt import PyJWKClient
 from pydantic import BaseModel
 from pymysql.cursors import DictCursor
 
@@ -37,20 +49,45 @@ for env_file in (HERE / ".env.docker", HERE.parent / ".env.docker", HERE / ".env
         print(f"Loaded env file: {env_file}", file=sys.stderr)
         break
 
+# While true, the old shared X-Internal-Key is still accepted (rollout only).
+ALLOW_INTERNAL_KEY = os.getenv("ALLOW_INTERNAL_KEY", "true").lower() == "true"
+
 REQUIRED_ENV = [
-    "INTERNAL_API_KEY",
+    "SPEC_API_KEY",  # lets the MCP server read /openapi.json, nothing else
     "MYSQL_HOST",
     "MYSQL_USER",
     "MYSQL_PASSWORD",
     "MYSQL_DATABASE",
 ]
+if ALLOW_INTERNAL_KEY:
+    REQUIRED_ENV.append("INTERNAL_API_KEY")
 missing = [name for name in REQUIRED_ENV if not os.getenv(name)]
 if missing:
     sys.exit(f"Missing required environment variables: {', '.join(missing)}")
 
-INTERNAL_API_KEY = os.environ["INTERNAL_API_KEY"]
-if len(INTERNAL_API_KEY) < 32:
+SPEC_API_KEY = os.environ["SPEC_API_KEY"]
+if len(SPEC_API_KEY) < 32:
+    sys.exit("SPEC_API_KEY must be at least 32 characters long.")
+
+INTERNAL_API_KEY = os.getenv("INTERNAL_API_KEY", "")
+if INTERNAL_API_KEY and len(INTERNAL_API_KEY) < 32:
     sys.exit("INTERNAL_API_KEY must be at least 32 characters long.")
+
+# Auth0 settings, the same values the MCP server uses, so the backend can
+# verify ChatGPT users' tokens itself.
+AUTH0_DOMAIN = os.getenv("AUTH0_DOMAIN", "")
+AUDIENCES = [a.strip() for a in os.getenv("AUTH0_AUDIENCE", "").split(",") if a.strip()]
+if not (AUTH0_DOMAIN and AUDIENCES):
+    print(
+        "WARNING: AUTH0_DOMAIN / AUTH0_AUDIENCE not set; Auth0 tokens will be refused.",
+        file=sys.stderr,
+    )
+
+_jwks = (
+    PyJWKClient(f"https://{AUTH0_DOMAIN}/.well-known/jwks.json")
+    if AUTH0_DOMAIN
+    else None
+)
 
 # The built-in /docs and /openapi.json routes are switched off. The spec is
 # served from our own key-protected /openapi.json route further down.
@@ -62,15 +99,6 @@ app = FastAPI(
     redoc_url=None,
     openapi_url=None,
 )
-
-
-# ---------------------------------------------------------------------------
-# Authentication: shared internal key (service-to-service)
-# ---------------------------------------------------------------------------
-def require_internal_key(x_internal_key: str | None = Header(default=None)) -> None:
-    supplied = (x_internal_key or "").encode()
-    if not secrets.compare_digest(supplied, INTERNAL_API_KEY.encode()):
-        raise HTTPException(status_code=401, detail="Unauthorized")
 
 
 # ---------------------------------------------------------------------------
@@ -89,6 +117,112 @@ def get_db_connection():
         # path of the provider's CA certificate if yours does.
         ssl_ca=os.getenv("MYSQL_SSL_CA") or None,
     )
+
+
+# ---------------------------------------------------------------------------
+# Authentication
+# ---------------------------------------------------------------------------
+def _same(a: str, b: str) -> bool:
+    return secrets.compare_digest(a.encode(), b.encode())
+
+
+def verify_personal_key(presented: str) -> dict | None:
+    """Check a personal API key ("emk_<id>_<secret>") against the api_keys
+    table. Only a hash is stored. Returns the caller's identity, or None."""
+    parts = presented.split("_", 2)
+    if len(parts) != 3 or parts[0] != "emk":
+        return None
+    key_id = parts[1]
+
+    connection = None
+    try:
+        connection = get_db_connection()
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT key_id, owner, customer, key_hash FROM api_keys "
+                "WHERE key_id = %s AND revoked_at IS NULL "
+                "AND (expires_at IS NULL OR expires_at > UTC_TIMESTAMP())",
+                (key_id,),
+            )
+            row = cursor.fetchone()
+        if not row:
+            return None
+        given = hashlib.sha256(presented.encode()).hexdigest()
+        if not hmac.compare_digest(given, row["key_hash"]):
+            return None
+        return {"auth": "api_key", "owner": row["owner"], "customer": row["customer"]}
+    except pymysql.MySQLError as error:
+        # Fail closed: if the key table cannot be read, nobody gets in
+        print(f"MySQL error while checking a key: {error}", file=sys.stderr)
+        return None
+    finally:
+        if connection:
+            connection.close()
+
+
+def verify_auth0_jwt(token: str) -> dict | None:
+    """Verify an Auth0 access token (signature, audience, issuer, expiry)."""
+    if not _jwks or not AUDIENCES:
+        return None
+    try:
+        signing_key = _jwks.get_signing_key_from_jwt(token).key
+        claims = jwt.decode(
+            token,
+            signing_key,
+            algorithms=["RS256"],
+            audience=AUDIENCES,
+            issuer=f"https://{AUTH0_DOMAIN}/",
+            options={"require": ["exp", "iss", "aud"]},
+        )
+    except jwt.PyJWTError as error:
+        print(f"Backend rejected a token: {error}", file=sys.stderr)
+        return None
+    return {"auth": "auth0", "owner": claims.get("sub", "unknown"), "customer": None}
+
+
+def require_caller(
+    authorization: str | None = Header(default=None),
+    x_internal_key: str | None = Header(default=None),
+) -> dict:
+    """Every business endpoint depends on this. Returns who is calling."""
+    # Legacy shared key (rollout only)
+    if (
+        ALLOW_INTERNAL_KEY
+        and INTERNAL_API_KEY
+        and x_internal_key
+        and _same(x_internal_key, INTERNAL_API_KEY)
+    ):
+        return {"auth": "internal_key", "owner": "mcp-server", "customer": None}
+
+    if authorization and authorization[:7].lower() == "bearer ":
+        token = authorization[7:].strip()
+        caller = None
+        if token.startswith("emk_"):
+            caller = verify_personal_key(token)
+        elif token.count(".") == 2:
+            caller = verify_auth0_jwt(token)
+        if caller:
+            return caller
+
+    raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def require_spec_access(
+    x_spec_key: str | None = Header(default=None),
+    x_internal_key: str | None = Header(default=None),
+) -> None:
+    """Guards /openapi.json only: the spec-only key (or, during the rollout,
+    the old shared key)."""
+    if x_spec_key and _same(x_spec_key, SPEC_API_KEY):
+        return
+    if (
+        ALLOW_INTERNAL_KEY
+        and INTERNAL_API_KEY
+        and x_internal_key
+        and _same(x_internal_key, INTERNAL_API_KEY)
+    ):
+        return
+    raise HTTPException(status_code=401, detail="Unauthorized")
 
 
 # ---------------------------------------------------------------------------
@@ -133,7 +267,7 @@ def health() -> dict:
 @app.get(
     "/openapi.json",
     include_in_schema=False,
-    dependencies=[Depends(require_internal_key)],
+    dependencies=[Depends(require_spec_access)],
 )
 def openapi_spec() -> dict:
     """The OpenAPI spec the MCP server reads to build its tools."""
@@ -148,7 +282,7 @@ def openapi_spec() -> dict:
     operation_id="list_employees",
     summary="List all employees with their leave balances",
     response_model=list[EmployeeLeave],
-    dependencies=[Depends(require_internal_key)],
+    dependencies=[Depends(require_caller)],
 )
 def list_employees():
     """List every employee with their employee ID, name and current casual,
@@ -200,7 +334,7 @@ def list_employees():
     operation_id="get_employee_leave_balance",
     summary="Get one employee's leave balances",
     response_model=EmployeeLeaveDetail,
-    dependencies=[Depends(require_internal_key)],
+    dependencies=[Depends(require_caller)],
 )
 def get_employee_leave_balance(
     employee_id: str = PathParam(
@@ -308,7 +442,7 @@ def to_employee_leave(row: dict) -> EmployeeLeave:
     operation_id="search_employees",
     summary="Find employees by name",
     response_model=list[EmployeeLeave],
-    dependencies=[Depends(require_internal_key)],
+    dependencies=[Depends(require_caller)],
 )
 def search_employees(
     name: str = Query(
@@ -350,7 +484,7 @@ def search_employees(
     operation_id="find_employees_low_on_leave",
     summary="Find employees running low on one type of leave",
     response_model=list[EmployeeLeave],
-    dependencies=[Depends(require_internal_key)],
+    dependencies=[Depends(require_caller)],
 )
 def find_employees_low_on_leave(
     leave_type: LeaveType = Query(
@@ -392,7 +526,7 @@ def find_employees_low_on_leave(
     operation_id="get_leave_summary",
     summary="Company-wide leave totals and averages",
     response_model=LeaveSummary,
-    dependencies=[Depends(require_internal_key)],
+    dependencies=[Depends(require_caller)],
 )
 def get_leave_summary():
     """Get company-wide leave statistics: how many employees have a leave

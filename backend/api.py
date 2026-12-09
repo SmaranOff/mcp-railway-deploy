@@ -17,6 +17,8 @@ Who may call what:
     The backend checks it itself, so the MCP server holds no master key.
   * /openapi.json needs the spec-only key:  X-Spec-Key: <SPEC_API_KEY>
     (it can read the API description and nothing else)
+  * Every access decision (allowed or denied) writes one JSON audit line from
+    this service: to stdout, and also to LOG_DIR/audit.log when LOG_DIR is set.
   * Legacy: while ALLOW_INTERNAL_KEY=true the old shared X-Internal-Key is
     still accepted, so the rollout can be done without downtime. Set it to
     "false" (and delete INTERNAL_API_KEY) when the switch-over is finished.
@@ -24,9 +26,13 @@ Who may call what:
 
 import hashlib
 import hmac
+import json
+import logging
 import os
 import secrets
 import sys
+from datetime import datetime, timezone
+from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from typing import Literal
 
@@ -34,7 +40,15 @@ import jwt  # pip install "pyjwt[crypto]"
 import pymysql
 import uvicorn
 from dotenv import load_dotenv  # pip install python-dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException, Path as PathParam, Query
+from fastapi import (
+    Depends,
+    FastAPI,
+    Header,
+    HTTPException,
+    Path as PathParam,
+    Query,
+    Request,
+)
 from jwt import PyJWKClient
 from pydantic import BaseModel
 from pymysql.cursors import DictCursor
@@ -99,6 +113,50 @@ app = FastAPI(
     redoc_url=None,
     openapi_url=None,
 )
+
+
+# ---------------------------------------------------------------------------
+# Audit log: one JSON line per access decision, written by THIS service.
+# Goes to stdout (Railway's log view) and, when LOG_DIR is set, also to
+#   <LOG_DIR>/audit.log              today
+#   <LOG_DIR>/audit.log.YYYY-MM-DD   one file per past day (UTC)
+# Old daily files are deleted after LOG_RETENTION_DAYS (default 90).
+# Secrets are never logged: not keys, not tokens, not the query string.
+# A problem with the log folder never breaks a request.
+# ---------------------------------------------------------------------------
+LOG_DIR = os.getenv("LOG_DIR", "").strip()
+LOG_RETENTION_DAYS = int(os.getenv("LOG_RETENTION_DAYS", "90"))
+
+_audit_file = None
+if LOG_DIR:
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        _handler = TimedRotatingFileHandler(
+            os.path.join(LOG_DIR, "audit.log"),
+            when="midnight",
+            utc=True,
+            backupCount=LOG_RETENTION_DAYS,
+            encoding="utf-8",
+        )
+        _handler.setFormatter(logging.Formatter("%(message)s"))
+        _audit_file = logging.getLogger("backend_audit_file")
+        _audit_file.setLevel(logging.INFO)
+        _audit_file.propagate = False
+        _audit_file.addHandler(_handler)
+        print(f"Audit log folder: {LOG_DIR}", file=sys.stderr)
+    except OSError as error:
+        print(f"WARNING: cannot write audit logs to {LOG_DIR}: {error}", file=sys.stderr)
+        _audit_file = None
+
+
+def audit_log(**fields) -> None:
+    line = json.dumps({"ts": datetime.now(timezone.utc).isoformat(), "layer": "backend", **fields})
+    print(line, flush=True)
+    if _audit_file is not None:
+        try:
+            _audit_file.info(line)
+        except Exception as error:  # noqa: BLE001 - logging must never break a request
+            print(f"WARNING: audit file write failed: {error!r}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -180,11 +238,26 @@ def verify_auth0_jwt(token: str) -> dict | None:
     return {"auth": "auth0", "owner": claims.get("sub", "unknown"), "customer": None}
 
 
+def _route_info(request: Request) -> dict:
+    """Which endpoint is being called. Uses the route template (for example
+    /employees/{employee_id}/leave-balance) so employee IDs never enter the log."""
+    route = request.scope.get("route")
+    return {
+        "method": request.method,
+        "endpoint": getattr(route, "path", "unknown"),
+        "tool": getattr(route, "operation_id", None),
+    }
+
+
 def require_caller(
+    request: Request,
     authorization: str | None = Header(default=None),
     x_internal_key: str | None = Header(default=None),
 ) -> dict:
-    """Every business endpoint depends on this. Returns who is calling."""
+    """Every business endpoint depends on this. Returns who is calling, and
+    writes one audit line for the decision."""
+    info = _route_info(request)
+
     # Legacy shared key (rollout only)
     if (
         ALLOW_INTERNAL_KEY
@@ -192,28 +265,40 @@ def require_caller(
         and x_internal_key
         and _same(x_internal_key, INTERNAL_API_KEY)
     ):
-        return {"auth": "internal_key", "owner": "mcp-server", "customer": None}
+        caller = {"auth": "internal_key", "owner": "mcp-server", "customer": None}
+        audit_log(status="allowed", **caller, **info)
+        return caller
 
+    reason = "no_credential"
     if authorization and authorization[:7].lower() == "bearer ":
         token = authorization[7:].strip()
         caller = None
         if token.startswith("emk_"):
+            reason = "invalid_or_revoked_key"
             caller = verify_personal_key(token)
         elif token.count(".") == 2:
+            reason = "invalid_token"
             caller = verify_auth0_jwt(token)
+        else:
+            reason = "unrecognized_credential"
         if caller:
+            audit_log(status="allowed", **caller, **info)
             return caller
 
+    audit_log(status="denied", reason=reason, auth=None, owner=None, customer=None, **info)
     raise HTTPException(status_code=401, detail="Unauthorized")
 
 
 def require_spec_access(
+    request: Request,
     x_spec_key: str | None = Header(default=None),
     x_internal_key: str | None = Header(default=None),
 ) -> None:
     """Guards /openapi.json only: the spec-only key (or, during the rollout,
     the old shared key)."""
+    info = _route_info(request)
     if x_spec_key and _same(x_spec_key, SPEC_API_KEY):
+        audit_log(status="allowed", auth="spec_key", owner="mcp-server", customer=None, **info)
         return
     if (
         ALLOW_INTERNAL_KEY
@@ -221,7 +306,16 @@ def require_spec_access(
         and x_internal_key
         and _same(x_internal_key, INTERNAL_API_KEY)
     ):
+        audit_log(status="allowed", auth="internal_key", owner="mcp-server", customer=None, **info)
         return
+    audit_log(
+        status="denied",
+        reason="no_or_wrong_spec_key",
+        auth=None,
+        owner=None,
+        customer=None,
+        **info,
+    )
     raise HTTPException(status_code=401, detail="Unauthorized")
 
 

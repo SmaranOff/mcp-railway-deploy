@@ -90,6 +90,9 @@ if INTERNAL_API_KEY and len(INTERNAL_API_KEY) < 32:
 # Auth0 settings, the same values the MCP server uses, so the backend can
 # verify ChatGPT users' tokens itself.
 AUTH0_DOMAIN = os.getenv("AUTH0_DOMAIN", "")
+# Custom claim holding the IP the person signed in from (set by an Auth0 Action;
+# must match the bridge's LOGIN_IP_CLAIM).
+LOGIN_IP_CLAIM = os.getenv("LOGIN_IP_CLAIM", "https://mcp-gateway.example/login_ip")
 AUDIENCES = [a.strip() for a in os.getenv("AUTH0_AUDIENCE", "").split(",") if a.strip()]
 if not (AUTH0_DOMAIN and AUDIENCES):
     print(
@@ -208,7 +211,12 @@ def verify_personal_key(presented: str) -> dict | None:
         given = hashlib.sha256(presented.encode()).hexdigest()
         if not hmac.compare_digest(given, row["key_hash"]):
             return None
-        return {"auth": "api_key", "owner": row["owner"], "customer": row["customer"]}
+        return {
+            "auth": "api_key",
+            "owner": row["owner"],
+            "customer": row["customer"],
+            "login_ip": None,
+        }
     except pymysql.MySQLError as error:
         # Fail closed: if the key table cannot be read, nobody gets in
         print(f"MySQL error while checking a key: {error}", file=sys.stderr)
@@ -235,7 +243,13 @@ def verify_auth0_jwt(token: str) -> dict | None:
     except jwt.PyJWTError as error:
         print(f"Backend rejected a token: {error}", file=sys.stderr)
         return None
-    return {"auth": "auth0", "owner": claims.get("sub", "unknown"), "customer": None}
+    login_ip = claims.get(LOGIN_IP_CLAIM)
+    return {
+        "auth": "auth0",
+        "owner": claims.get("sub", "unknown"),
+        "customer": None,
+        "login_ip": str(login_ip)[:64] if login_ip else None,
+    }
 
 
 def _route_info(request: Request) -> dict:
@@ -265,7 +279,12 @@ def require_caller(
         and x_internal_key
         and _same(x_internal_key, INTERNAL_API_KEY)
     ):
-        caller = {"auth": "internal_key", "owner": "mcp-server", "customer": None}
+        caller = {
+            "auth": "internal_key",
+            "owner": "mcp-server",
+            "customer": None,
+            "login_ip": None,
+        }
         audit_log(status="allowed", **caller, **info)
         return caller
 
@@ -285,7 +304,15 @@ def require_caller(
             audit_log(status="allowed", **caller, **info)
             return caller
 
-    audit_log(status="denied", reason=reason, auth=None, owner=None, customer=None, **info)
+    audit_log(
+        status="denied",
+        reason=reason,
+        auth=None,
+        owner=None,
+        customer=None,
+        login_ip=None,
+        **info,
+    )
     raise HTTPException(status_code=401, detail="Unauthorized")
 
 

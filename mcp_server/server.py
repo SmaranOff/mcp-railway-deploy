@@ -122,6 +122,9 @@ AUTH0_DOMAIN = os.getenv("AUTH0_DOMAIN", "")
 AUTH0_AUDIENCE = os.getenv("AUTH0_AUDIENCE", "")
 AUDIENCES = [a.strip() for a in AUTH0_AUDIENCE.split(",") if a.strip()]
 PUBLIC_URL = os.getenv("PUBLIC_URL", "").rstrip("/")
+# Custom claim that the Auth0 post-login Action fills with the IP address the
+# person signed in from. Must match the claim name used in the Action.
+LOGIN_IP_CLAIM = os.getenv("LOGIN_IP_CLAIM", "https://mcp-gateway.example/login_ip")
 ENFORCE_SCOPES = os.getenv("ENFORCE_SCOPES", "true").lower() != "false"
 
 if not (AUTH0_DOMAIN and AUDIENCES and PUBLIC_URL):
@@ -434,10 +437,12 @@ class AuthMiddleware:
                     verify_auth0_jwt, supplied.decode(errors="ignore")
                 )
                 if claims is not None:
+                    login_ip = claims.get(LOGIN_IP_CLAIM)
                     identity = {
                         "auth": "auth0",
                         "owner": claims.get("sub", "unknown"),
                         "customer": None,
+                        "login_ip": str(login_ip)[:64] if login_ip else None,
                     }
 
         if identity is None:
@@ -469,6 +474,7 @@ class AuthMiddleware:
                         owner=identity["owner"],
                         customer=identity["customer"],
                         ip=ip,
+                        login_ip=identity.get("login_ip"),
                         status="forbidden",
                     )
                     response = JSONResponse(
@@ -491,6 +497,7 @@ class AuthMiddleware:
                     owner=identity["owner"],
                     customer=identity["customer"],
                     ip=ip,
+                    login_ip=identity.get("login_ip"),
                     status="allowed",
                 )
 

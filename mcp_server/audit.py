@@ -41,7 +41,7 @@ if LOG_DIR:
         _file_logger = None
 
 
-def log_call(*, tool, auth_type, owner, customer=None, ip=None, status="ok"):
+def log_call(*, tool, auth_type, owner, customer=None, ip=None, status="ok", login_ip=None):
     line = json.dumps({
         "ts": datetime.now(timezone.utc).isoformat(),
         "tool": tool,
@@ -49,6 +49,7 @@ def log_call(*, tool, auth_type, owner, customer=None, ip=None, status="ok"):
         "owner": owner,           # key owner or Auth0 subject
         "customer": customer,
         "ip": ip,                 # X-Real-IP; the vendor's IP for hosted connectors
+        "login_ip": login_ip,     # the person's IP when they signed in to Auth0
         "status": status,
     })
     print(line, file=sys.stdout, flush=True)

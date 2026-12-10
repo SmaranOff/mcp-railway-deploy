@@ -200,7 +200,7 @@ def verify_personal_key(presented: str) -> dict | None:
         connection = get_db_connection()
         with connection.cursor() as cursor:
             cursor.execute(
-                "SELECT key_id, owner, customer, key_hash FROM api_keys "
+                "SELECT key_id, owner, customer, key_hash, activated_ip FROM api_keys "
                 "WHERE key_id = %s AND revoked_at IS NULL "
                 "AND (expires_at IS NULL OR expires_at > UTC_TIMESTAMP())",
                 (key_id,),
@@ -215,7 +215,7 @@ def verify_personal_key(presented: str) -> dict | None:
             "auth": "api_key",
             "owner": row["owner"],
             "customer": row["customer"],
-            "login_ip": None,
+            "login_ip": row["activated_ip"],  # browser IP recorded at activation
         }
     except pymysql.MySQLError as error:
         # Fail closed: if the key table cannot be read, nobody gets in

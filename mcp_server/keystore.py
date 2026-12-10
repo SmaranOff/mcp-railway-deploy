@@ -46,7 +46,7 @@ def verify_key(presented: str):
     key_id = parts[1]
     with _conn("bridge") as conn, conn.cursor() as cur:
         cur.execute(
-            "SELECT key_id, owner, customer, key_hash FROM api_keys "
+            "SELECT key_id, owner, customer, key_hash, activated_ip FROM api_keys "
             "WHERE key_id=%s AND revoked_at IS NULL "
             "AND (expires_at IS NULL OR expires_at > UTC_TIMESTAMP())",
             (key_id,),
@@ -58,7 +58,23 @@ def verify_key(presented: str):
             "UPDATE api_keys SET last_used_at = UTC_TIMESTAMP() WHERE key_id=%s",
             (key_id,),
         )
-    return {"key_id": row["key_id"], "owner": row["owner"], "customer": row["customer"]}
+    return {
+        "key_id": row["key_id"],
+        "owner": row["owner"],
+        "customer": row["customer"],
+        "login_ip": row["activated_ip"],  # browser IP recorded at activation, or None
+    }
+
+
+def activate_key(key_id: str, ip: str) -> None:
+    """Record the browser IP a person activated their key from.
+    The bridge's DB user needs UPDATE on activated_ip and activated_at only."""
+    with _conn("bridge") as conn, conn.cursor() as cur:
+        cur.execute(
+            "UPDATE api_keys SET activated_ip=%s, activated_at=UTC_TIMESTAMP() "
+            "WHERE key_id=%s",
+            (ip, key_id),
+        )
 
 
 # ---------- admin (run from your machine) ----------

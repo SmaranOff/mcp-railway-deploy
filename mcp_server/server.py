@@ -21,28 +21,31 @@ Every tool call and every rejected request writes one JSON log line to stdout.
 """
 
 import asyncio
+import html
+import ipaddress
 import json
 import os
 import secrets
 import sys
 import time
 from pathlib import Path
+from urllib.parse import parse_qs
 
 import jwt
 import uvicorn
 from dotenv import load_dotenv  # pip install python-dotenv
 from fastmcp import FastMCP
 from jwt import PyJWKClient
-from starlette.responses import JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse
 
 # The Dockerfile runs "python -m mcp_server.server", so the helper modules are
 # imported through the package; the fallback covers "python server.py".
 try:
     from mcp_server.audit import log_call
-    from mcp_server.keystore import verify_key
+    from mcp_server.keystore import activate_key, verify_key
 except ImportError:
     from audit import log_call
-    from keystore import verify_key
+    from keystore import activate_key, verify_key
 
 # Lets a tool call see the HTTP request that triggered it, so the caller's own
 # credential can be forwarded to the backend.
@@ -125,6 +128,9 @@ PUBLIC_URL = os.getenv("PUBLIC_URL", "").rstrip("/")
 # Custom claim that the Auth0 post-login Action fills with the IP address the
 # person signed in from. Must match the claim name used in the Action.
 LOGIN_IP_CLAIM = os.getenv("LOGIN_IP_CLAIM", "https://mcp-gateway.example/login_ip")
+# When true, a personal key is refused until its owner has opened /activate in
+# a browser (so the key is tied to a recorded IP). Off by default.
+REQUIRE_ACTIVATION = os.getenv("REQUIRE_ACTIVATION", "false").lower() == "true"
 ENFORCE_SCOPES = os.getenv("ENFORCE_SCOPES", "true").lower() != "false"
 
 if not (AUTH0_DOMAIN and AUDIENCES and PUBLIC_URL):
@@ -248,6 +254,95 @@ async def read_body(receive) -> bytes:
         if not message.get("more_body", False):
             break
     return b"".join(chunks)
+
+
+# ---------------------------------------------------------------------------
+# Key activation page (/activate)
+# The person opens this page in their own browser and pastes their key. The
+# browser connects to us directly, so X-Real-IP is the person's own address.
+# It is stored on the key's row and shown as login_ip in every later log line.
+# ---------------------------------------------------------------------------
+ACTIVATE_HEADERS = {
+    "Cache-Control": "no-store",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"
+    ),
+}
+
+
+def activation_page(message: str = "", ok: bool = False) -> str:
+    colour = "#0a6b2d" if ok else "#a12a2a"
+    note = (
+        f'<p style="color:{colour};font-weight:600">{html.escape(message)}</p>'
+        if message
+        else ""
+    )
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Activate your access key</title>
+<style>
+body{{font-family:system-ui,sans-serif;max-width:30rem;margin:4rem auto;padding:0 1rem;color:#1a1a1a}}
+input{{width:100%;padding:.6rem;margin:.4rem 0 1rem;box-sizing:border-box;font-size:1rem}}
+button{{padding:.6rem 1.2rem;font-size:1rem;cursor:pointer}}
+</style></head><body><main>
+<h1>Activate your access key</h1>
+<p>Paste the key you were given. This links your key to the network address you are
+connecting from now, so we can tell where it is used from.</p>
+{note}
+<form method="post" action="/activate">
+<label>Access key<input type="password" name="key" autocomplete="off" required></label>
+<button type="submit">Activate</button>
+</form></main></body></html>"""
+
+
+def activate_with_key(key: str, ip: str) -> tuple[bool, str]:
+    """Check the key and record the browser IP on it. The message never says
+    whether a key exists, was revoked or has expired."""
+    try:
+        ipaddress.ip_address(ip)
+    except ValueError:
+        return False, "Could not determine your network address. Please try again."
+    found = check_personal_key(key)
+    if not found:
+        return False, "That key was not accepted."
+    try:
+        activate_key(found["key_id"], ip)
+    except Exception as error:  # noqa: BLE001
+        print(f"Activation failed: {error!r}", file=sys.stderr)
+        return False, "Activation failed. Please try again later."
+    log_call(
+        tool="activate",
+        auth_type="api_key",
+        owner=found["owner"],
+        customer=found["customer"],
+        ip=ip,
+        login_ip=ip,
+        status="activated",
+    )
+    return True, f"Activated. Your key is now linked to {ip}."
+
+
+async def handle_activate(scope, receive, send) -> None:
+    headers = {k.lower(): v for k, v in scope["headers"]}
+    ip = headers.get(b"x-real-ip", b"").decode(errors="ignore").strip() or (
+        (scope.get("client") or ("",))[0]
+    )
+    if scope["method"] == "POST":
+        body = await read_body(receive)  # small: nginx caps request bodies at 1 MB
+        fields = parse_qs(body.decode(errors="ignore"))
+        key = (fields.get("key") or [""])[0].strip()
+        ok, message = await asyncio.to_thread(activate_with_key, key, ip)
+        page = activation_page(message, ok)
+        status = 200 if ok else 400
+    elif scope["method"] == "GET":
+        page, status = activation_page(), 200
+    else:
+        page, status = "Method not allowed", 405
+    response = HTMLResponse(page, status_code=status, headers=ACTIVATE_HEADERS)
+    await response(scope, receive, send)
 
 
 # ---------------------------------------------------------------------------
@@ -400,6 +495,11 @@ class AuthMiddleware:
             await response(scope, receive, send)
             return
 
+        # Public key-activation page (the key itself is the credential)
+        if path == "/activate":
+            await handle_activate(scope, receive, send)
+            return
+
         headers = {k.lower(): v for k, v in scope["headers"]}
 
         # Client address: Railway's edge sets X-Real-IP. For Claude/ChatGPT
@@ -420,11 +520,17 @@ class AuthMiddleware:
                 found = await asyncio.to_thread(
                     check_personal_key, supplied.decode(errors="ignore")
                 )
-                if found:
+                if found and REQUIRE_ACTIVATION and not found.get("login_ip"):
+                    print(
+                        f"Key {found['key_id']} refused: not activated yet",
+                        file=sys.stderr,
+                    )
+                elif found:
                     identity = {
                         "auth": "api_key",
                         "owner": found["owner"],
                         "customer": found["customer"],
+                        "login_ip": found.get("login_ip"),
                     }
             elif (
                 ALLOW_SHARED_KEY

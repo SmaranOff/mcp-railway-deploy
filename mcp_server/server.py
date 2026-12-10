@@ -131,6 +131,9 @@ LOGIN_IP_CLAIM = os.getenv("LOGIN_IP_CLAIM", "https://mcp-gateway.example/login_
 # When true, a personal key is refused until its owner has opened /activate in
 # a browser (so the key is tied to a recorded IP). Off by default.
 REQUIRE_ACTIVATION = os.getenv("REQUIRE_ACTIVATION", "false").lower() == "true"
+# With REQUIRE_ACTIVATION=true, a key also stops working this many hours after its
+# last activation (the person opens /activate again to renew it). 0 = no time limit.
+ACTIVATION_MAX_AGE_HOURS = float(os.getenv("ACTIVATION_MAX_AGE_HOURS", "0"))
 ENFORCE_SCOPES = os.getenv("ENFORCE_SCOPES", "true").lower() != "false"
 
 if not (AUTH0_DOMAIN and AUDIENCES and PUBLIC_URL):
@@ -270,6 +273,19 @@ ACTIVATE_HEADERS = {
         "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"
     ),
 }
+
+
+def activation_ok(found: dict) -> bool:
+    """Is this personal key allowed to be used right now, given the activation rules?"""
+    if not REQUIRE_ACTIVATION:
+        return True
+    if not found.get("login_ip"):
+        return False  # never activated
+    if ACTIVATION_MAX_AGE_HOURS > 0:
+        age = found.get("activation_age_seconds")
+        if age is None or age > ACTIVATION_MAX_AGE_HOURS * 3600:
+            return False  # activation has expired
+    return True
 
 
 def activation_page(message: str = "", ok: bool = False) -> str:
@@ -514,16 +530,22 @@ class AuthMiddleware:
             supplied = auth[7:].strip()
 
         identity = None  # who is calling
+        needs_activation = False  # valid key, but not (or no longer) activated
         claims = None    # set only for Auth0 callers
         if supplied:
             if supplied.startswith(b"emk_"):  # personal API key (Claude)
                 found = await asyncio.to_thread(
                     check_personal_key, supplied.decode(errors="ignore")
                 )
-                if found and REQUIRE_ACTIVATION and not found.get("login_ip"):
-                    print(
-                        f"Key {found['key_id']} refused: not activated yet",
-                        file=sys.stderr,
+                if found and not activation_ok(found):
+                    needs_activation = True
+                    log_call(
+                        tool=None,
+                        auth_type="api_key",
+                        owner=found["owner"],
+                        customer=found["customer"],
+                        ip=ip,
+                        status="not_activated",
                     )
                 elif found:
                     identity = {
@@ -550,6 +572,17 @@ class AuthMiddleware:
                         "customer": None,
                         "login_ip": str(login_ip)[:64] if login_ip else None,
                     }
+
+        if identity is None and needs_activation:
+            response = JSONResponse(
+                {
+                    "error": "key_not_activated",
+                    "message": f"Open {PUBLIC_URL}/activate in a browser and activate this key.",
+                },
+                status_code=403,
+            )
+            await response(scope, receive, send)
+            return
 
         if identity is None:
             log_call(tool=None, auth_type=None, owner=None, ip=ip, status="unauthorized")

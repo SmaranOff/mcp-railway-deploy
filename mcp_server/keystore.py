@@ -46,7 +46,9 @@ def verify_key(presented: str):
     key_id = parts[1]
     with _conn("bridge") as conn, conn.cursor() as cur:
         cur.execute(
-            "SELECT key_id, owner, customer, key_hash, activated_ip FROM api_keys "
+            "SELECT key_id, owner, customer, key_hash, activated_ip, "
+            "TIMESTAMPDIFF(SECOND, activated_at, UTC_TIMESTAMP()) AS activation_age "
+            "FROM api_keys "
             "WHERE key_id=%s AND revoked_at IS NULL "
             "AND (expires_at IS NULL OR expires_at > UTC_TIMESTAMP())",
             (key_id,),
@@ -63,6 +65,7 @@ def verify_key(presented: str):
         "owner": row["owner"],
         "customer": row["customer"],
         "login_ip": row["activated_ip"],  # browser IP recorded at activation, or None
+        "activation_age_seconds": row["activation_age"],  # None if never activated
     }
 
 

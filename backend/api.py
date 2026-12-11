@@ -17,6 +17,15 @@ Who may call what:
     The backend checks it itself, so the MCP server holds no master key.
   * /openapi.json needs the spec-only key:  X-Spec-Key: <SPEC_API_KEY>
     (it can read the API description and nothing else)
+  * An API key is only accepted when BOTH checks pass: the key is valid (active,
+    unexpired) AND an IP address in that key's own allowed list (table api_allowed_ips)
+    is behind the request. A bad key gets 401, a good key without an approved IP gets 403.
+      - ip_mode CALL:       the IP of this very call (the MCP server passes it on in a
+                            signed header, X-Client-IP-Assertion, never from the body).
+      - ip_mode ACTIVATION: the IP the person activated the key from in a browser. The
+                            activation must still be valid and that IP must still be in
+                            the list, so removing an IP takes effect immediately.
+    This API has read-only endpoints.
   * Every access decision (allowed or denied) writes one JSON audit line from
     this service: to stdout, and also to LOG_DIR/audit.log when LOG_DIR is set.
   * Legacy: while ALLOW_INTERNAL_KEY=true the old shared X-Internal-Key is
@@ -26,11 +35,13 @@ Who may call what:
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
 import secrets
 import sys
+import time
 from datetime import datetime, timezone
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
@@ -78,6 +89,19 @@ if ALLOW_INTERNAL_KEY:
 missing = [name for name in REQUIRED_ENV if not os.getenv(name)]
 if missing:
     sys.exit(f"Missing required environment variables: {', '.join(missing)}")
+
+# Per-key IP whitelist. The MCP server signs the client IP it observed with this
+# shared secret; the backend only trusts an IP that carries a valid signature.
+# Set ENFORCE_IP_WHITELIST=false ONLY during the rollout (see the deploy notes).
+ENFORCE_IP_WHITELIST = os.getenv("ENFORCE_IP_WHITELIST", "true").lower() == "true"
+CLIENT_IP_SIGNING_SECRET = os.getenv("CLIENT_IP_SIGNING_SECRET", "")
+CLIENT_IP_MAX_AGE_SECONDS = int(os.getenv("CLIENT_IP_MAX_AGE_SECONDS", "60"))
+# ACTIVATION keys stop working this many hours after their last activation (0 = no limit).
+ACTIVATION_MAX_AGE_HOURS = float(os.getenv("ACTIVATION_MAX_AGE_HOURS", "0"))
+if ENFORCE_IP_WHITELIST and len(CLIENT_IP_SIGNING_SECRET) < 32:
+    sys.exit("CLIENT_IP_SIGNING_SECRET (32+ characters) is required while ENFORCE_IP_WHITELIST=true.")
+if not ENFORCE_IP_WHITELIST:
+    print("WARNING: ENFORCE_IP_WHITELIST=false, per-key IP checks are OFF.", file=sys.stderr)
 
 SPEC_API_KEY = os.environ["SPEC_API_KEY"]
 if len(SPEC_API_KEY) < 32:
@@ -200,7 +224,9 @@ def verify_personal_key(presented: str) -> dict | None:
         connection = get_db_connection()
         with connection.cursor() as cursor:
             cursor.execute(
-                "SELECT key_id, owner, customer, key_hash, activated_ip FROM api_keys "
+                "SELECT key_id, owner, customer, key_hash, activated_ip, ip_mode, "
+                "TIMESTAMPDIFF(SECOND, activated_at, UTC_TIMESTAMP()) AS activation_age "
+                "FROM api_keys "
                 "WHERE key_id = %s AND revoked_at IS NULL "
                 "AND (expires_at IS NULL OR expires_at > UTC_TIMESTAMP())",
                 (key_id,),
@@ -213,9 +239,12 @@ def verify_personal_key(presented: str) -> dict | None:
             return None
         return {
             "auth": "api_key",
+            "key_id": row["key_id"],
             "owner": row["owner"],
             "customer": row["customer"],
             "login_ip": row["activated_ip"],  # browser IP recorded at activation
+            "ip_mode": row["ip_mode"],
+            "activation_age_seconds": row["activation_age"],
         }
     except pymysql.MySQLError as error:
         # Fail closed: if the key table cannot be read, nobody gets in
@@ -263,13 +292,111 @@ def _route_info(request: Request) -> dict:
     }
 
 
+def verify_client_ip(request: Request, credential: str) -> str | None:
+    """The client IP the MCP server observed, if its signed assertion is genuine,
+    fresh and bound to THIS credential. Anything else returns None.
+    Header format:  <ip>|<unix time>|<hmac>   (HMAC-SHA256 over ip|time|credential-fingerprint)"""
+    raw = request.headers.get("x-client-ip-assertion", "")
+    if not raw or not CLIENT_IP_SIGNING_SECRET:
+        return None
+    parts = raw.split("|")
+    if len(parts) != 3:
+        return None
+    ip_text, ts_text, mac = parts
+    try:
+        timestamp = int(ts_text)
+        ip = ipaddress.ip_address(ip_text)
+    except ValueError:
+        return None
+    if abs(time.time() - timestamp) > CLIENT_IP_MAX_AGE_SECONDS:
+        return None
+    fingerprint = hashlib.sha256(credential.encode()).hexdigest()
+    expected = hmac.new(
+        CLIENT_IP_SIGNING_SECRET.encode(),
+        f"{ip_text}|{ts_text}|{fingerprint}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(expected, mac):
+        return None
+    ip = getattr(ip, "ipv4_mapped", None) or ip  # ::ffff:1.2.3.4 -> 1.2.3.4
+    return str(ip)
+
+
+def load_allowed_ips(key_id: str) -> list[str] | None:
+    """The ACTIVE allowed addresses/ranges of ONE key. None if the table cannot
+    be read (the caller then denies the request)."""
+    connection = None
+    try:
+        connection = get_db_connection()
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT allowed_ip FROM api_allowed_ips "
+                "WHERE key_id = %s AND status = 'ACTIVE'",
+                (key_id,),
+            )
+            return [row["allowed_ip"] for row in cursor.fetchall()]
+    except pymysql.MySQLError as error:
+        print(f"MySQL error while loading allowed IPs: {error}", file=sys.stderr)
+        return None
+    finally:
+        if connection:
+            connection.close()
+
+
+def check_key_ip(key_id: str, observed_ip: str | None) -> str | None:
+    """Is this IP allowed for THIS key (and only this key)?
+    Returns None when allowed, otherwise the reason it is refused."""
+    if observed_ip is None:
+        return "client_ip_unverified"
+    entries = load_allowed_ips(key_id)
+    if entries is None:
+        return "ip_check_unavailable"
+    if not entries:
+        return "no_allowed_ips"  # default deny
+    try:
+        ip = ipaddress.ip_address(observed_ip)
+    except ValueError:
+        return "client_ip_unverified"
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    for entry in entries:
+        try:
+            network = ipaddress.ip_network(entry.strip(), strict=False)
+        except ValueError:
+            print(f"Ignoring invalid allowed_ip {entry!r} on key {key_id}", file=sys.stderr)
+            continue
+        if ip.version == network.version and ip in network:
+            return None
+    return "ip_not_allowed"
+
+
+def authorize_key(caller: dict, observed_ip: str | None) -> str | None:
+    """The IP rule for a key that already passed the key check.
+    Returns None when allowed, otherwise the reason it is refused."""
+    if caller.get("ip_mode") == "CALL":
+        # direct connections: the IP of this very call must be approved
+        return check_key_ip(caller["key_id"], observed_ip)
+
+    # ACTIVATION keys: the IP was checked when the person activated the key in a
+    # browser. Calls come from the vendor's servers, so their IP proves nothing.
+    # Here we confirm the activation is still valid and its IP is still approved.
+    activated_ip = caller.get("login_ip")
+    if not activated_ip:
+        return "not_activated"
+    if ACTIVATION_MAX_AGE_HOURS > 0:
+        age = caller.get("activation_age_seconds")
+        if age is None or age > ACTIVATION_MAX_AGE_HOURS * 3600:
+            return "activation_expired"
+    return check_key_ip(caller["key_id"], activated_ip)
+
+
 def require_caller(
     request: Request,
     authorization: str | None = Header(default=None),
     x_internal_key: str | None = Header(default=None),
 ) -> dict:
     """Every business endpoint depends on this. Returns who is calling, and
-    writes one audit line for the decision."""
+    writes one audit line for the decision.
+    API keys need a valid key AND an allowed client IP; neither alone is enough."""
     info = _route_info(request)
 
     # Legacy shared key (rollout only)
@@ -294,15 +421,34 @@ def require_caller(
         caller = None
         if token.startswith("emk_"):
             reason = "invalid_or_revoked_key"
-            caller = verify_personal_key(token)
+            caller = verify_personal_key(token)  # check 1: key valid, active, unexpired
+            if caller:
+                observed_ip = verify_client_ip(request, token)
+                if ENFORCE_IP_WHITELIST:
+                    denial = authorize_key(caller, observed_ip)  # check 2: approved IP
+                    if denial:
+                        audit_log(
+                            status="denied",
+                            reason=denial,
+                            auth="api_key",
+                            owner=caller["owner"],
+                            customer=caller["customer"],
+                            key_id=caller["key_id"],
+                            observed_ip=observed_ip,
+                            login_ip=caller.get("login_ip"),
+                            **info,
+                        )
+                        raise HTTPException(status_code=403, detail="Forbidden")
+                audit_log(status="allowed", **caller, observed_ip=observed_ip, **info)
+                return caller
         elif token.count(".") == 2:
             reason = "invalid_token"
             caller = verify_auth0_jwt(token)
+            if caller:
+                audit_log(status="allowed", **caller, **info)
+                return caller
         else:
             reason = "unrecognized_credential"
-        if caller:
-            audit_log(status="allowed", **caller, **info)
-            return caller
 
     audit_log(
         status="denied",

@@ -9,6 +9,7 @@ The admin CLI uses KEYS_ADMIN_DB_* env vars (full rights on api_keys).
 """
 import hashlib
 import hmac
+import ipaddress
 import os
 import secrets
 
@@ -46,7 +47,7 @@ def verify_key(presented: str):
     key_id = parts[1]
     with _conn("bridge") as conn, conn.cursor() as cur:
         cur.execute(
-            "SELECT key_id, owner, customer, key_hash, activated_ip, "
+            "SELECT key_id, owner, customer, key_hash, activated_ip, ip_mode, "
             "TIMESTAMPDIFF(SECOND, activated_at, UTC_TIMESTAMP()) AS activation_age "
             "FROM api_keys "
             "WHERE key_id=%s AND revoked_at IS NULL "
@@ -66,7 +67,38 @@ def verify_key(presented: str):
         "customer": row["customer"],
         "login_ip": row["activated_ip"],  # browser IP recorded at activation, or None
         "activation_age_seconds": row["activation_age"],  # None if never activated
+        "ip_mode": row["ip_mode"],  # "ACTIVATION" or "CALL"
     }
+
+
+def ip_in_entries(ip_text: str, entries) -> bool:
+    """Is this address inside any of the allowed addresses or CIDR ranges?
+    No entries means no (default deny). Invalid entries are skipped."""
+    try:
+        ip = ipaddress.ip_address(ip_text)
+    except ValueError:
+        return False
+    ip = getattr(ip, "ipv4_mapped", None) or ip  # ::ffff:1.2.3.4 -> 1.2.3.4
+    for entry in entries:
+        try:
+            network = ipaddress.ip_network(str(entry).strip(), strict=False)
+        except ValueError:
+            continue
+        if ip.version == network.version and ip in network:
+            return True
+    return False
+
+
+def ip_allowed_for_key(key_id: str, ip_text: str) -> bool:
+    """Is this address in THIS key's list of ACTIVE allowed addresses?
+    The bridge's DB user can only read that list, never change it."""
+    with _conn("bridge") as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT allowed_ip FROM api_allowed_ips WHERE key_id=%s AND status='ACTIVE'",
+            (key_id,),
+        )
+        entries = [row["allowed_ip"] for row in cur.fetchall()]
+    return ip_in_entries(ip_text, entries)
 
 
 def activate_key(key_id: str, ip: str) -> None:

@@ -21,6 +21,8 @@ Every tool call and every rejected request writes one JSON log line to stdout.
 """
 
 import asyncio
+import hashlib
+import hmac
 import html
 import ipaddress
 import json
@@ -42,10 +44,10 @@ from starlette.responses import HTMLResponse, JSONResponse
 # imported through the package; the fallback covers "python server.py".
 try:
     from mcp_server.audit import log_call
-    from mcp_server.keystore import activate_key, verify_key
+    from mcp_server.keystore import activate_key, ip_allowed_for_key, verify_key
 except ImportError:
     from audit import log_call
-    from keystore import activate_key, verify_key
+    from keystore import activate_key, ip_allowed_for_key, verify_key
 
 # Lets a tool call see the HTTP request that triggered it, so the caller's own
 # credential can be forwarded to the backend.
@@ -86,6 +88,7 @@ ALLOW_SHARED_KEY = os.getenv("ALLOW_SHARED_KEY", "true").lower() == "true"
 REQUIRED_ENV = [
     "BACKEND_URL",       # base URL of the REST API, e.g. http://127.0.0.1:8001
     "SPEC_API_KEY",      # lets this server read the REST API's /openapi.json
+    "CLIENT_IP_SIGNING_SECRET",  # signs the client IP passed to the backend
 ]
 if ALLOW_SHARED_KEY:
     REQUIRED_ENV.append("MCP_API_KEY")  # legacy shared key Claude uses today
@@ -112,6 +115,9 @@ if _missing_key_db:
 
 BACKEND_URL = os.environ["BACKEND_URL"].rstrip("/")
 SPEC_API_KEY = os.environ["SPEC_API_KEY"]  # spec only; opens no business endpoint
+CLIENT_IP_SIGNING_SECRET = os.environ["CLIENT_IP_SIGNING_SECRET"]
+if len(CLIENT_IP_SIGNING_SECRET) < 32:
+    sys.exit("CLIENT_IP_SIGNING_SECRET must be at least 32 characters long.")
 
 # ---------------------------------------------------------------------------
 # Auth0 configuration (used for ChatGPT sign-in)
@@ -279,6 +285,8 @@ def activation_ok(found: dict) -> bool:
     """Is this personal key allowed to be used right now, given the activation rules?"""
     if not REQUIRE_ACTIVATION:
         return True
+    if found.get("ip_mode") == "CALL":
+        return True  # CALL keys are checked on every call by the backend instead
     if not found.get("login_ip"):
         return False  # never activated
     if ACTIVATION_MAX_AGE_HOURS > 0:
@@ -306,7 +314,7 @@ button{{padding:.6rem 1.2rem;font-size:1rem;cursor:pointer}}
 </style></head><body><main>
 <h1>Activate your access key</h1>
 <p>Paste the key you were given. This links your key to the network address you are
-connecting from now, so we can tell where it is used from.</p>
+connecting from now, and only works from a network your administrator has approved.</p>
 {note}
 <form method="post" action="/activate">
 <label>Access key<input type="password" name="key" autocomplete="off" required></label>
@@ -324,6 +332,26 @@ def activate_with_key(key: str, ip: str) -> tuple[bool, str]:
     found = check_personal_key(key)
     if not found:
         return False, "That key was not accepted."
+    try:
+        approved = ip_allowed_for_key(found["key_id"], ip)
+    except Exception as error:  # noqa: BLE001
+        print(f"Whitelist lookup failed: {error!r}", file=sys.stderr)
+        return False, "Activation failed. Please try again later."
+    if not approved:
+        # Tell the admin which address was tried, so they can verify it with the customer
+        log_call(
+            tool="activate",
+            auth_type="api_key",
+            owner=found["owner"],
+            customer=found["customer"],
+            ip=ip,
+            login_ip=None,
+            status="activation_denied",
+        )
+        return False, (
+            f"Your network address ({ip}) is not approved for this key. "
+            "Ask your administrator to approve it."
+        )
     try:
         activate_key(found["key_id"], ip)
     except Exception as error:  # noqa: BLE001
@@ -408,6 +436,32 @@ def caller_credential() -> str | None:
     return request.headers.get("x-api-key") or None
 
 
+def caller_ip() -> str | None:
+    """The client IP of the connection behind the running tool call: X-Real-IP,
+    which Railway's edge sets (it replaces anything the client sent) and nginx passes
+    on. No fallback to the socket address, which is nginx, not the client. If there
+    is no usable IP the backend refuses the call."""
+    try:
+        request = get_http_request()
+    except Exception:  # noqa: BLE001
+        return None
+    return request.headers.get("x-real-ip", "").strip() or None
+
+
+def sign_client_ip(ip: str, credential: str) -> str:
+    """<ip>|<unix time>|<hmac>. The signature covers the IP, the time and a
+    fingerprint of the credential, so the backend can tell the value came from
+    this server, is fresh, and belongs to the key being used."""
+    timestamp = str(int(time.time()))
+    fingerprint = hashlib.sha256(credential.encode()).hexdigest()
+    mac = hmac.new(
+        CLIENT_IP_SIGNING_SECRET.encode(),
+        f"{ip}|{timestamp}|{fingerprint}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"{ip}|{timestamp}|{mac}"
+
+
 async def attach_caller_credential(request) -> None:
     """Runs before every call to the backend. The backend gets the caller's own
     credential, never a master key. With no credential the call goes out
@@ -415,6 +469,9 @@ async def attach_caller_credential(request) -> None:
     credential = caller_credential()
     if credential:
         request.headers["Authorization"] = f"Bearer {credential}"
+        ip = caller_ip()
+        if ip:
+            request.headers["X-Client-IP-Assertion"] = sign_client_ip(ip, credential)
 
 
 # Every call a generated tool makes goes through this client. It has no master

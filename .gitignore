@@ -3,3 +3,6 @@
 .venv
 __pycache__/
 *.pyc
+results.sarif
+opengrep.exe
+install.sh

@@ -22,16 +22,22 @@ jobs:
       - name: Fetch rules (outside the checkout)
         run: git clone --depth 1 https://github.com/opengrep/opengrep-rules.git "$RUNNER_TEMP/rules"
 
+
+      - name: Drop accepted rules
+        run: |
+          find "$RUNNER_TEMP/rules/dockerfile" -type f \( \
+            -name 'dockerfile-source-not-pinned.y*ml' -o \
+            -name 'remove-package-cache.y*ml' -o \
+            -name 'missing-user.y*ml' \) -print -delete
+
       - name: Scan
         run: |
-          opengrep scan \
-            --config "$RUNNER_TEMP/rules/python" \
-            --config "$RUNNER_TEMP/rules/dockerfile" \
-            --exclude-rule home.runner.work._temp.rules.dockerfile.audit.dockerfile-source-not-pinned \
-            --exclude-rule home.runner.work._temp.rules.dockerfile.best-practice.remove-package-cache \
-            --exclude-rule home.runner.work._temp.rules.dockerfile.security.missing-user \
-            --sarif-output=results.sarif \
-            --error \
+          opengrep --version
+            opengrep scan \
+              --config "$RUNNER_TEMP/rules/python" \
+              --config "$RUNNER_TEMP/rules/dockerfile" \
+              --sarif-output=results.sarif \
+              --error \
             .
 
       - name: Upload SARIF

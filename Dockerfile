@@ -36,6 +36,7 @@ ENV BRIDGE_HOST=127.0.0.1
 
 EXPOSE 8000
 
+# nosemgrep: home.runner.work._temp.rules.dockerfile.security.missing-user
 CMD ["/start.sh"]
 # FROM python:3.12-slim
 

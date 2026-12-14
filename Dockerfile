@@ -24,6 +24,11 @@ COPY start.sh /start.sh
 # strip Windows line endings if the file was edited on Windows
 RUN sed -i 's/\r$//' /start.sh && chmod +x /start.sh
 
+# non-root user; start.sh fixes the log volume ownership then drops to this user
+RUN useradd --system --create-home --uid 10001 appuser \
+    && mkdir -p /app/logs \
+    && chown -R appuser:appuser /app /var/log/nginx /var/lib/nginx
+
 # nginx listens on PORT (public). The bridge listens only on 127.0.0.1:BRIDGE_PORT.
 ENV PORT=8000
 ENV BRIDGE_PORT=8001

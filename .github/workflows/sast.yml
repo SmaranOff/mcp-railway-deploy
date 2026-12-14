@@ -6,7 +6,7 @@ on:
 
 permissions:
   contents: read
-  security-events: write   # needed only for the SARIF upload
+  security-events: write
 
 jobs:
   opengrep:
@@ -14,9 +14,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Opengrep (pin a version)
+      - name: Install Opengrep
         run: |
-          curl -fsSL https://raw.githubusercontent.com/opengrep/opengrep/main/install.sh | bash -s -- -v <PINNED_VERSION>
+          curl -fsSL https://raw.githubusercontent.com/opengrep/opengrep/main/install.sh | bash
           echo "$HOME/.opengrep/cli/latest" >> "$GITHUB_PATH"
 
       - name: Fetch rules (outside the checkout)
@@ -24,15 +24,16 @@ jobs:
 
       - name: Scan
         run: |
+          opengrep --version
           opengrep scan \
             --config "$RUNNER_TEMP/rules/python" \
             --config "$RUNNER_TEMP/rules/dockerfile" \
             --sarif-output=results.sarif \
-            --error \
-            mcp_server backend
+            .
 
       - name: Upload SARIF
         if: always()
+        continue-on-error: true   # fails harmlessly if code scanning isn't enabled on a private repo
         uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: results.sarif

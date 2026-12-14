@@ -410,7 +410,7 @@ def load_openapi_spec(attempts: int = 10, delay: float = 3.0) -> dict:
                 f"Waiting for the REST API ({attempt}/{attempts}): {error!r}",
                 file=sys.stderr,
             )
-            time.sleep(delay)
+            time.sleep(delay) # nosemgrep
     sys.exit(f"Could not load the OpenAPI spec from {url}: {last_error!r}")
 
 

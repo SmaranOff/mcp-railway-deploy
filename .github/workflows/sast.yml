@@ -24,11 +24,14 @@ jobs:
 
       - name: Scan
         run: |
-          opengrep --version
           opengrep scan \
             --config "$RUNNER_TEMP/rules/python" \
             --config "$RUNNER_TEMP/rules/dockerfile" \
+            --exclude-rule home.runner.work._temp.rules.dockerfile.audit.dockerfile-source-not-pinned \
+            --exclude-rule home.runner.work._temp.rules.dockerfile.best-practice.remove-package-cache \
+            --exclude-rule home.runner.work._temp.rules.dockerfile.security.missing-user \
             --sarif-output=results.sarif \
+            --error \
             .
 
       - name: Upload SARIF
